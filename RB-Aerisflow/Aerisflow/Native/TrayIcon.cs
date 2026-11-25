@@ -15,6 +15,17 @@ public sealed class TrayIcon : IDisposable
 
     public Action? OnOpenMenu;
 
+    /// <summary>Shows a short system notification from the tray icon.</summary>
+    public void ShowNotification(string title, string message)
+    {
+        if (_notifyIcon == null) return;
+        try
+        {
+            _notifyIcon.ShowBalloonTip(7000, title, message, ToolTipIcon.Info);
+        }
+        catch { }
+    }
+
     public void Start(Icon icon)
     {
         _notifyIcon = new NotifyIcon

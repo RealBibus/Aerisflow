@@ -15,6 +15,7 @@
         SnapsToDevicePixels="True"
         Deactivated="Window_Deactivated"
         KeyDown="Window_KeyDown"
+        PreviewKeyDown="Window_PreviewKeyDown"
         Closing="Window_Closing">
     <Window.Resources>
         <SolidColorBrush x:Key="MenuHoverBrush" Color="#1AFFFFFF"/>
@@ -200,6 +201,39 @@
             <Setter Property="Margin" Value="2,0,0,4"/>
         </Style>
 
+        <Style x:Key="ThinScrollThumb" TargetType="Thumb">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="MinHeight" Value="28"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border CornerRadius="3" Background="#7FFFFFFF" Margin="1,0" SnapsToDevicePixels="True"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- App-styled, unobtrusive scrollbar for the flyout instead of the thick system one. -->
+        <Style TargetType="ScrollBar">
+            <Setter Property="OverridesDefaultStyle" Value="True"/>
+            <Setter Property="Width" Value="6"/>
+            <Setter Property="Background" Value="#12FFFFFF"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="Transparent">
+                            <Border CornerRadius="3" Background="{TemplateBinding Background}" Margin="1,2"/>
+                            <Track x:Name="PART_Track" IsDirectionReversed="True">
+                                <Track.Thumb>
+                                    <Thumb Style="{StaticResource ThinScrollThumb}"/>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="PopPanel" TargetType="Border">
             <Setter Property="RenderTransformOrigin" Value="0.5,0"/>
             <Setter Property="RenderTransform">
@@ -299,6 +333,15 @@
                                 Minimum="0" Maximum="1" SmallChange="0.05" LargeChange="0.2" Margin="0,0,0,7"/>
 
                         <Grid Margin="0,0,0,3">
+                            <TextBlock Text="Drift height limit" Style="{StaticResource SectionLabel}"/>
+                            <TextBlock x:Name="DriftHeightValue" Text="40 px" HorizontalAlignment="Right"
+                                       Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
+                                       FontSize="11.5" FontWeight="SemiBold"/>
+                        </Grid>
+                        <Slider x:Name="DriftHeightSlider" Style="{StaticResource MenuSlider}"
+                                Minimum="2" Maximum="40" SmallChange="1" LargeChange="5" Margin="0,0,0,7"/>
+
+                        <Grid Margin="0,0,0,3">
                             <TextBlock Text="Bass kick" Style="{StaticResource SectionLabel}"/>
                             <TextBlock x:Name="BassValue" Text="60%" HorizontalAlignment="Right"
                                        Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
@@ -364,6 +407,15 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
+                            <TextBlock Text="Storm / lightning" Style="{StaticResource SubItemLabel}" VerticalAlignment="Center"/>
+                            <ToggleButton Grid.Column="1" x:Name="StormToggle" Style="{StaticResource SwitchToggle}" VerticalAlignment="Center"/>
+                        </Grid>
+
+                        <Grid Margin="0,3,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
                             <TextBlock Text="Frost on edges" Style="{StaticResource SubItemLabel}" VerticalAlignment="Center"/>
                             <ToggleButton Grid.Column="1" x:Name="FrostToggle" Style="{StaticResource SwitchToggle}" VerticalAlignment="Center"/>
                         </Grid>
@@ -397,6 +449,19 @@
                                 </StackPanel>
                             </Grid>
                         </Border>
+
+                        <Border x:Name="WarmCursorHit" Background="Transparent" Margin="0,3,0,0"
+                                Focusable="True" Cursor="Hand" MouseLeftButtonUp="WarmCursorHit_MouseUp"
+                                ToolTipService.ToolTip="Press the hotkey to warm the cursor and melt nearby snow. Click to assign a new key combination.">
+                            <Grid Height="22">
+                                <TextBlock Text="Warm cursor" Style="{StaticResource SubItemLabel}"/>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
+                                    <TextBlock x:Name="WarmCursorValue" Text="Ctrl+Shift+M" Style="{StaticResource SectionValue}"/>
+                                    <TextBlock Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="10"
+                                               Margin="6,1,0,0" Foreground="#99FFFFFF" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
                     </StackPanel>
                 </Border>
 
@@ -405,7 +470,7 @@
                     <StackPanel>
                         <Grid Margin="0,0,0,3">
                             <TextBlock Text="Snow hue" Style="{StaticResource SectionLabel}"/>
-                            <TextBlock x:Name="SnowHueValue" Text="210°" HorizontalAlignment="Right"
+                            <TextBlock x:Name="SnowHueValue" Text="205°" HorizontalAlignment="Right"
                                        Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
                                        FontSize="11.5" FontWeight="SemiBold"/>
                         </Grid>
@@ -414,7 +479,7 @@
 
                         <Grid Margin="0,0,0,3">
                             <TextBlock Text="Snow tint" Style="{StaticResource SectionLabel}"/>
-                            <TextBlock x:Name="SnowSatValue" Text="45%" HorizontalAlignment="Right"
+                            <TextBlock x:Name="SnowSatValue" Text="12%" HorizontalAlignment="Right"
                                        Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
                                        FontSize="11.5" FontWeight="SemiBold"/>
                         </Grid>
@@ -433,7 +498,7 @@
                         <StackPanel x:Name="RainColorBlock" Visibility="Collapsed">
                             <Grid Margin="0,0,0,3">
                                 <TextBlock Text="Rain hue" Style="{StaticResource SectionLabel}"/>
-                                <TextBlock x:Name="RainHueValue" Text="215°" HorizontalAlignment="Right"
+                                <TextBlock x:Name="RainHueValue" Text="205°" HorizontalAlignment="Right"
                                            Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
                                            FontSize="11.5" FontWeight="SemiBold"/>
                             </Grid>
@@ -443,7 +508,7 @@
 
                         <Grid Margin="0,0,0,3">
                             <TextBlock Text="Haze hue" Style="{StaticResource SectionLabel}"/>
-                            <TextBlock x:Name="MistHueValue" Text="210°" HorizontalAlignment="Right"
+                            <TextBlock x:Name="MistHueValue" Text="205°" HorizontalAlignment="Right"
                                        Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
                                        FontSize="11.5" FontWeight="SemiBold"/>
                         </Grid>
@@ -472,6 +537,15 @@
                 <TextBlock Text="UPDATES" Style="{StaticResource GroupHeader}"/>
                 <Border Style="{StaticResource PopPanel}" Background="{StaticResource CardBrush}" CornerRadius="8" Padding="10,6" Margin="0,0,0,7">
                     <StackPanel>
+                        <Grid Margin="0,0,0,3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Auto-update" Style="{StaticResource SubItemLabel}" VerticalAlignment="Center"/>
+                            <ToggleButton Grid.Column="1" x:Name="AutoUpdateToggle" Style="{StaticResource SwitchToggle}" VerticalAlignment="Center"/>
+                        </Grid>
+
                         <Grid Margin="0,0,0,3">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>

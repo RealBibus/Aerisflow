@@ -14,6 +14,7 @@ public sealed class FullscreenWatcher
     private const uint GW_HWNDNEXT = 2;
     private const long WS_CAPTION = 0x00C00000;
     private const long WS_THICKFRAME = 0x00040000;
+    private const long WS_MAXIMIZE = 0x01000000;
     private const long WS_EX_TOPMOST = 0x00000008;
     private const long WS_EX_TRANSPARENT = 0x00000020;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
@@ -46,6 +47,8 @@ public sealed class FullscreenWatcher
     private int _left, _top, _right, _bottom;
     private uint _shellProcess;
     private bool _last;
+    private bool _rawLast;
+    private long _rawChangedAt;
     private IntPtr _lastBlocker;
     private long _overrideAt;
     private bool _override;
@@ -133,8 +136,21 @@ public sealed class FullscreenWatcher
             }
         }
 
-        Report(active, blocker, reason);
-        return active;
+        // Switching windows can produce a one-frame borderless candidate. Require
+        // a short hold before hiding snow, and keep it hidden briefly after the
+        // candidate disappears, so the layer never flickers on focus changes.
+        if (active != _rawLast)
+        {
+            _rawLast = active;
+            _rawChangedAt = now;
+        }
+        long holdMs = active ? 600 : 200;
+        bool stable = _rawChangedAt == 0 || now - _rawChangedAt >= holdMs;
+        bool result = stable ? active : _last;
+        IntPtr reportBlocker = result ? (blocker != IntPtr.Zero ? blocker : _lastBlocker) : IntPtr.Zero;
+
+        Report(result, reportBlocker, reason);
+        return result;
     }
 
     private bool IsCandidate(IntPtr window, IntPtr own)
@@ -158,7 +174,12 @@ public sealed class FullscreenWatcher
         if (r.Left > _left + 2 || r.Top > _top + 2 || r.Right < _right - 2 || r.Bottom < _bottom - 2) return false;
 
         long style = GetWindowLongPtr(window, GWL_STYLE).ToInt64();
-        if ((style & (WS_CAPTION | WS_THICKFRAME)) == 0) return true;
+
+        // A maximized normal window fills the whole monitor when the taskbar is
+        // auto-hidden. It is still a window, not a fullscreen game: never hide the
+        // snow because of it. Real exclusive/D3D fullscreen is already reported by
+        // SHQueryUserNotificationState above; borderless fullscreen has no frame.
+        if ((style & (WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE)) != 0) return false;
 
         if (GetClientRect(window, out var client))
         {
@@ -171,7 +192,10 @@ public sealed class FullscreenWatcher
                 && Math.Abs(origin.Y + client.Bottom - _bottom) <= 4) return true;
             }
         }
-        return false;
+
+        // Borderless window that covers the monitor: treat it as fullscreen only
+        // when it is the foreground window. A background frame never hides snow.
+        return GetForegroundWindow() == window;
     }
 
     private void Report(bool active, IntPtr blocker, string reason)

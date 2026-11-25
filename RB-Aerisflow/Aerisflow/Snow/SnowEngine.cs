@@ -5,6 +5,23 @@ namespace Aerisflow;
 
 public enum FullscreenOverlayMode { On, Off }
 
+/// <summary>A lightning strike on a tracked window, consumed by the host to shake it.</summary>
+public readonly struct LightningStrike
+{
+    public IntPtr Target { get; }
+    public double X { get; }
+    public double Y { get; }
+    public double Strength { get; }
+
+    public LightningStrike(IntPtr target, double x, double y, double strength)
+    {
+        Target = target;
+        X = x;
+        Y = y;
+        Strength = strength;
+    }
+}
+
 public sealed class SnowEngine
 {
     private const double MissingGrace = 0.05;
@@ -16,6 +33,9 @@ public sealed class SnowEngine
     private const double FrostFadeSeconds = 8.0;
     private const double WetThreshold = 0.5;
 
+    /// <summary>Radius, in engine DIPs, of the warm cursor's melt halo.</summary>
+    public const double WarmCursorRadius = 95.0;
+
     public double MeltAfterSeconds { get; set; } = 0;
 
     private readonly List<Flake> _flakes = new List<Flake>();
@@ -23,10 +43,30 @@ public sealed class SnowEngine
     private readonly List<SnowDrift> _drifts = new List<SnowDrift>();
     private readonly List<SnowChunk> _chunks = new List<SnowChunk>();
     private readonly Random _rand = new Random();
+    private static bool IsTaskbar(WindowRect w) =>
+        string.Equals(w.ClassName, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(w.ClassName, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase);
+
+    private double EffectiveDepth(bool ground) =>
+        Math.Min(ground ? SnowDrift.MaxHeight : SnowDrift.LedgeDepth, _driftHeightLimit);
+
+    private static readonly HashSet<string> UnshakeableClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "#32768", "tooltips_class32", "NotifyIconOverflowWindow",
+        "Xaml_WindowedPopupClass", "XamlExplorerHostIslandWindow",
+        "ApplicationManager_ImmersiveShellWindow", "MultitaskingViewFrame",
+        "TaskListThumbnailWnd", "ForegroundStaging", "Shell_InputSwitchTopLevelWindow",
+        "Windows.UI.Composition.DesktopWindowContentBridge", "Windows.Internal.Shell.TabProxyWindow",
+        "DesktopWindowXamlSource", "CicMarshalWndClass", "MSCTFIME UI", "Default IME", "IME",
+    };
+
     private HashSet<IntPtr> _seen = new HashSet<IntPtr>();
     private List<(double Left, double Right)> _segmentsA = new List<(double Left, double Right)>();
     private List<(double Left, double Right)> _segmentsB = new List<(double Left, double Right)>();
     private double _time;
+    private double _strikeTimer = 5.0;
+    private int _flashSeed;
     private double _spawnAcc;
     private double _windValue;
     private double _windTarget;
@@ -41,14 +81,17 @@ public sealed class SnowEngine
     private double _groundBottom;
     private double _groundRight;
     private bool _hasGround;
+    private double _driftHeightLimit = 40.0;
+    private volatile bool _replaceParticles;
+    private volatile bool _pendingDriftDepth;
 
     private double _wetness;
-    private double _snowHue = 210;
-    private double _snowSat = 0.45;
-    private double _rainHue = 215;
-    private double _rainSat = 0.5;
-    private double _mistHue = 210;
-    private double _mistSat = 0.3;
+    private double _snowHue = 205;
+    private double _snowSat = 0.12;
+    private double _rainHue = 205;
+    private double _rainSat = 0.3;
+    private double _mistHue = 205;
+    private double _mistSat = 0.1;
 
     public double Top { get; private set; }
     public double Bottom { get; private set; }
@@ -80,9 +123,47 @@ public sealed class SnowEngine
     public double ModeIntensityBoost { get; set; } = 1.0;
     public double ModeSpeedBoost { get; set; } = 1.0;
     public bool Storm { get; set; }
+    public FallingKind Falling { get; set; } = FallingKind.Snow;
+
+    /// <summary>Upper bound, in DIPs, for every bank.</summary>
+    public double DriftHeightLimit
+    {
+        get => _driftHeightLimit;
+        set
+        {
+            double limit = Math.Clamp(value, 2.0, 40.0);
+            if (Math.Abs(_driftHeightLimit - limit) < 0.01) return;
+            _driftHeightLimit = limit;
+            // The tray UI writes this while the render thread owns the drift list.
+            // Apply the new cap on that thread instead of mutating it here.
+            _pendingDriftDepth = true;
+        }
+    }
+
+    /// <summary>Lightning state, read by both renderers. Flash decays to zero.</summary>
+    public double Flash { get; private set; }
+    public double FlashX { get; private set; }
+    public double FlashY { get; private set; }
+    public int FlashSeed { get; private set; }
+
+    /// <summary>Set by the active overlay while a system menu/flyout is on screen.
+    /// Snow stays above it; this flag only suppresses lightning window shakes.</summary>
+    public bool IsSystemPopupActive { get; set; }
+
+    /// <summary>Raised on the render thread when lightning hits a window.</summary>
+    public event Action<LightningStrike>? LightningStruck;
+
     public int TargetFps { get; set; } = 60;
     public FullscreenOverlayMode FullscreenMode { get; set; } = FullscreenOverlayMode.On;
     public bool IsFullscreenAppActive { get; set; }
+
+    /// <summary>
+    /// Toggled by the configurable global hotkey. The render loop only reads these
+    /// values, so volatile fields are enough and no lock is taken on the hot path.
+    /// </summary>
+    public volatile bool WarmCursorActive;
+    public double WarmCursorX;
+    public double WarmCursorY;
 
     public bool IsFullscreenHidden => IsFullscreenAppActive && FullscreenMode == FullscreenOverlayMode.On;
     public bool ShowDrifts => !(IsFullscreenAppActive && FullscreenMode == FullscreenOverlayMode.Off);
@@ -151,6 +232,49 @@ public sealed class SnowEngine
     public IReadOnlyList<SnowDrift> Drifts => _drifts;
     public bool IsEmpty => _flakes.Count == 0 && _drifts.TrueForAll(d => !d.HasSnow);
 
+    /// <summary>Applies one of the five tray modes. Storm stays a separate toggle.</summary>
+    public void ApplyMode(int index)
+    {
+        var previous = Falling;
+        switch (index)
+        {
+            case 1:
+            ModeIntensityBoost = 0.5;
+            ModeSpeedBoost = 0.7;
+            Wind = 0;
+            Falling = FallingKind.Snow;
+            break;
+            case 2:
+            ModeIntensityBoost = 2.0;
+            ModeSpeedBoost = 2.0;
+            Wind = 40;
+            Falling = FallingKind.Snow;
+            break;
+            case 3:
+            ModeIntensityBoost = 0.8;
+            ModeSpeedBoost = 0.8;
+            Wind = 0;
+            Falling = FallingKind.Leaves;
+            break;
+            case 4:
+            ModeIntensityBoost = 0.7;
+            ModeSpeedBoost = 0.7;
+            Wind = 0;
+            Falling = FallingKind.Sakura;
+            break;
+            default:
+            ModeIntensityBoost = 1.0;
+            ModeSpeedBoost = 1.0;
+            Wind = 0;
+            Falling = FallingKind.Snow;
+            break;
+        }
+
+        // A mode change replaces the particles in flight. Otherwise snowflakes
+        // spawned before the switch keep falling beside the new leaves.
+        if (previous != Falling) _replaceParticles = true;
+    }
+
     public void Advance(double frameDt, IReadOnlyList<WindowRect> windows)
     {
         if (frameDt <= 0) return;
@@ -193,7 +317,23 @@ public sealed class SnowEngine
             return;
         }
 
-        EnsureGround();
+        bool taskbarTracked = false;
+        for (int i = 0; i < _windows.Count; i++)
+        {
+            if (IsTaskbar(_windows[i])) { taskbarTracked = true; break; }
+        }
+        if (taskbarTracked)
+        {
+            // The real taskbar is a tracked surface now; the invisible work-area
+            // bank would otherwise grow a second, overlapping heap at the same edge.
+            if (_ground != null)
+            {
+                _drifts.Remove(_ground);
+                _ground = null;
+            }
+        }
+        else EnsureGround();
+
         var seen = _seen;
         for (int wi = 0; wi < _windows.Count; wi++)
         {
@@ -203,7 +343,7 @@ public sealed class SnowEngine
             var drift = FindDrift(w.Handle);
             if (drift == null)
             {
-                drift = new SnowDrift(w.Handle, w.ClassName, w.Left, w.Top, w.Right, SnowDrift.LedgeDepth,
+                drift = new SnowDrift(w.Handle, w.ClassName, w.Left, w.Top, w.Right, EffectiveDepth(false),
                 _rand.NextDouble() * Math.PI * 2, _rand.NextDouble() * Math.PI * 2);
                 drift.Born = _time;
                 drift.SetVisible(visible);
@@ -255,6 +395,19 @@ public sealed class SnowEngine
         if (dt <= 0) return;
         _time += dt;
 
+        if (_replaceParticles)
+        {
+            _replaceParticles = false;
+            _flakes.Clear();
+            _chunks.Clear();
+            _spawnAcc = 0;
+        }
+        if (_pendingDriftDepth)
+        {
+            _pendingDriftDepth = false;
+            ApplyDriftDepthLimit();
+        }
+
         Audio?.Tick(dt);
         double level = Audio?.Level ?? 0;
         double pulse = Audio?.Pulse ?? 0;
@@ -280,6 +433,7 @@ public sealed class SnowEngine
         WindNow = Wind + _windValue * swing;
 
         double rate = 45.0 * Intensity * Math.Max(0.1, ModeIntensityBoost);
+        if (Falling != FallingKind.Snow) rate *= 0.55;
         if (Storm) rate *= 1.55;
         _spawnAcc += dt * rate;
         if (_spawnAcc > 12) _spawnAcc = 12;
@@ -290,6 +444,8 @@ public sealed class SnowEngine
             Spawn();
             guard++;
         }
+
+        UpdateStorm(dt);
 
         if (impact > 0.03)
         {
@@ -310,11 +466,12 @@ public sealed class SnowEngine
         }
         if (write < count) _flakes.RemoveRange(write, count - write);
 
+        if (WarmCursorActive) WarmAt(WarmCursorX, WarmCursorY, dt);
+
         double relaxStrength = Math.Min(1.0, dt * 60.0);
         foreach (var drift in _drifts)
         {
-            if (Melt || (MeltAfterSeconds > 0 && _time - drift.Born >= MeltAfterSeconds))
-            drift.Melt(dt);
+            ApplyMelt(drift, dt);
             drift.Step(dt);
             if (drift.BrokeOff)
             {
@@ -335,6 +492,115 @@ public sealed class SnowEngine
             if (spillLeft > 1.5) ReleaseEdge(drift, true, spillLeft);
             if (spillRight > 1.5) ReleaseEdge(drift, false, spillRight);
         }
+    }
+
+    /// <summary>
+    /// Storm mode: random lightning hits an ordinary window. The bank on its ledge
+    /// jumps and sheds snow, a flash is exposed to the renderer, and the host is
+    /// asked to nudge the real window. Shell windows and fullscreen frames are skipped.
+    /// </summary>
+    private void UpdateStorm(double dt)
+    {
+        if (Flash > 0) Flash = Math.Max(0, Flash - dt * 2.6);
+        if (!Storm)
+        {
+            _strikeTimer = 4.0;
+            return;
+        }
+
+        _strikeTimer -= dt;
+        if (_strikeTimer > 0) return;
+        _strikeTimer = 5.0 + _rand.NextDouble() * 7.0;
+        if (_windows.Count == 0) return;
+
+        WindowRect? target = null;
+        for (int attempt = 0; attempt < 12 && target == null; attempt++)
+        {
+            var candidate = _windows[_rand.Next(_windows.Count)];
+            if (UnshakeableClasses.Contains(candidate.ClassName)) continue;
+            if (candidate.Width < 120 || candidate.Height < 80) continue;
+            if (candidate.Left <= 2 && candidate.Top <= 2
+            && candidate.Right >= _width - 2 && candidate.Bottom >= Bottom - 2) continue;
+            target = candidate;
+        }
+        if (target == null) return;
+
+        double strength = 0.55 + _rand.NextDouble() * 0.45;
+        double x = Math.Clamp(target.Left + target.Width * (0.15 + _rand.NextDouble() * 0.7), 0, _width);
+        double y = Math.Clamp(target.Top + target.Height * (0.10 + _rand.NextDouble() * 0.35), Top, Bottom);
+
+        Flash = 1.0;
+        FlashX = x;
+        FlashY = y;
+        FlashSeed = ++_flashSeed;
+
+        for (int i = 0; i < _drifts.Count; i++)
+        {
+            var drift = _drifts[i];
+            if (drift.Owner != target.Handle || !drift.HasSnow) continue;
+            drift.Shake(4.0 + 4.0 * strength);
+            BassBreak(drift, 0.7 + 0.3 * strength);
+        }
+
+        LightningStruck?.Invoke(new LightningStrike(target.Handle, x, y, strength));
+    }
+
+    /// <summary>
+    /// Melt modes:
+    /// 30/60/120/600 - a bank starts dissolving once it has existed for that long,
+    /// and disappears at roughly that pace;
+    /// Off (0) - no timer: banks only melt when a heap grows past a comfortable
+    /// depth, so falling snow never stops and the screen cannot bury itself.
+    /// </summary>
+    private void ApplyMelt(SnowDrift drift, double dt)
+    {
+        if (!Melt) return;
+        if (!drift.HasSnow) return;
+
+        if (MeltAfterSeconds > 0)
+        {
+            if (_time - drift.Born < MeltAfterSeconds) return;
+            // ~97% gone after the selected delay, regardless of heap size.
+            drift.Melt(dt, 3.0 / MeltAfterSeconds);
+            return;
+        }
+
+        double limit = Math.Max(2.0, drift.Depth * 0.55);
+        double peak = drift.Peak;
+        if (peak <= limit) return;
+        double excess = Math.Clamp((peak - limit) / limit, 0, 3);
+        drift.Melt(dt, 0.10 + 0.45 * excess);
+    }
+
+    /// <summary>Melts flakes and settled banks inside the warm cursor halo.</summary>
+    private void WarmAt(double x, double y, double dt)
+    {
+        double radius = WarmCursorRadius;
+        double radiusSq = radius * radius;
+
+        int count = _flakes.Count;
+        for (int i = 0; i < count; i++)
+        {
+            var f = _flakes[i];
+            if (f.MoteLife > 0) continue;
+            double dx = f.X - x;
+            double dy = f.Y - y;
+            double distSq = dx * dx + dy * dy;
+            if (distSq >= radiusSq) continue;
+
+            double falloff = 1.0 - Math.Sqrt(distSq) / radius;
+            double mote = 0.10 + 0.14 * falloff;
+            f.MoteLife = mote;
+            f.VX = dx * 0.5 + (dx >= 0 ? 1 : -1) * (10 + 30 * falloff);
+            f.VY = -30 - 70 * falloff;
+            f.Alpha = Math.Min(f.Alpha, 0.45);
+            f.Lump = false;
+            f.Volume = 0;
+            _flakes[i] = f;
+        }
+
+        for (int i = 0; i < _drifts.Count; i++)
+            _drifts[i].MeltAt(x, y, radius, dt);
     }
 
     private double NextWet() => Math.Clamp(_wetness + (_rand.NextDouble() - 0.5) * 0.25, 0, 1);
@@ -452,12 +718,29 @@ public sealed class SnowEngine
             SwaySpeed = data.SwaySpeed(_rand),
             Preset = preset,
             Wet = wet,
+            Spin = _rand.NextDouble() * Math.PI * 2,
+            SpinSpeed = preset.IsLeaf() ? (_rand.NextDouble() * 2.0 - 1.0) * 1.8 : 0,
         };
     }
 
     private void Spawn()
     {
         if (_flakes.Count >= MaxFlakes) return;
+
+        if (Falling != FallingKind.Snow)
+        {
+            var leafPreset = Falling == FallingKind.Sakura
+            ? ParticlePreset.Sakura : ParticlePreset.Leaf;
+            var leaf = NewFlake(leafPreset, _rand.NextDouble() * Math.Max(10, Width), 0, 0);
+            leaf.FallSpeed *= Math.Max(0.1, SpeedMultiplier * ModeSpeedBoost);
+            leaf.SwayAmp *= 1.15;
+            leaf.Y = Top - leaf.R - _rand.NextDouble() * 40;
+            leaf.PrevY = leaf.Y;
+            leaf.VY = leaf.FallSpeed * 0.4;
+            _flakes.Add(leaf);
+            return;
+        }
+
         double u = _rand.NextDouble();
         ParticlePreset preset;
         if (Storm)
@@ -497,7 +780,55 @@ public sealed class SnowEngine
         f.PrevX = f.X;
         f.PrevY = f.Y;
 
-                if (f.MoteLife > 0)
+        if (f.Preset.IsLeaf())
+        {
+            f.Spin += f.SpinSpeed * dt;
+            if (f.LeafFade > 0)
+            {
+                f.LeafFade -= dt * 0.40;
+                f.Alpha = Math.Clamp(f.LeafFade, 0, 1) * f.LeafBaseAlpha;
+                f.SpinSpeed *= Math.Exp(-dt * 2.5);
+                f.X += WindNow * dt * 0.03;
+                return f.LeafFade > 0 && f.Alpha > 0.01;
+            }
+
+            double leafPrevBottom = f.Y + f.R;
+            double flutter = Math.Sin(_time * f.SwaySpeed * 1.3 + f.Phase) * f.SwayAmp;
+            f.VX *= Math.Exp(-dt * 1.4);
+            f.VY += (f.FallSpeed * 1.15 - f.VY) * (1.0 - Math.Exp(-dt * 3.0));
+            f.X += (f.VX + flutter + WindNow * 0.7 + gust * 0.4) * dt;
+            f.Y += f.VY * dt;
+
+            double leafMargin = f.R + 6.0;
+            if (f.X < -leafMargin)
+            {
+                f.X += Width + leafMargin * 2.0;
+                f.PrevX = f.X;
+            }
+            else if (f.X > Width + leafMargin)
+            {
+                f.X -= Width + leafMargin * 2.0;
+                f.PrevX = f.X;
+            }
+
+            double leafBottom = f.Y + f.R;
+            SnowDrift? leafTarget = FindLanding(f, leafPrevBottom, leafBottom);
+            if (leafTarget != null)
+            {
+                double surface = leafTarget.SurfaceTop - leafTarget.HeightAtWorld(f.X);
+                f.Y = surface - f.R * 0.35;
+                f.PrevY = f.Y;
+                f.VX = 0;
+                f.VY = 0;
+                f.LeafFade = 1.0;
+                f.LeafBaseAlpha = f.Alpha;
+                return true;
+            }
+            if (f.Y > Bottom) return false;
+            return true;
+        }
+
+        if (f.MoteLife > 0)
         {
             f.MoteLife -= dt;
             bool droplet = f.Wet >= WetThreshold;
@@ -613,15 +944,23 @@ public sealed class SnowEngine
         var segments = _segmentsA;
         segments.Clear();
         segments.Add((0, w.Width));
+        // The taskbar is a shell surface, not a window ledge hidden by apps.
+        if (IsTaskbar(w)) return segments;
         List<(double Left, double Right)> scratch = _segmentsB;
         for (int j = 0; j < index; j++)
         {
             var above = _windows[j];
-            if (above.Bottom <= w.Top - SnowDrift.MaxHeight * 1.15) continue;
+            // Topmost HUDs/panels are painted under the snow; they do not really
+            // cover the ledge and must not cut a hole in the middle of it.
+            if (above.Topmost) continue;
+            if (above.Bottom <= w.Top - EffectiveDepth(false) * 1.15) continue;
             if (above.Top >= w.Top) continue;
             double left = above.Left - w.Left;
             double right = above.Right - w.Left;
             if (right <= 0 || left >= w.Width) continue;
+            // A frame only a few pixels inside the target is the same ledge after
+            // restore/shake, not a real occluder.
+            if (left > 0 && left < 10 && right > w.Width - 10 && right < w.Width) continue;
             scratch.Clear();
             var remaining = scratch;
             foreach (var (segLeft, segRight) in segments)
@@ -800,6 +1139,17 @@ public sealed class SnowEngine
         return (n - 0.5) * SnowDrift.ColumnWidth;
     }
 
+    private void ApplyDriftDepthLimit()
+    {
+        for (int i = 0; i < _drifts.Count; i++)
+        {
+            var drift = _drifts[i];
+            double baseDepth = drift.Owner == IntPtr.Zero
+            ? SnowDrift.MaxHeight : SnowDrift.LedgeDepth;
+            drift.SetDepth(Math.Min(baseDepth, _driftHeightLimit));
+        }
+    }
+
     private void ResetDrifts()
     {
         _drifts.Clear();
@@ -810,6 +1160,13 @@ public sealed class SnowEngine
     public void SetGround(double left, double bottom, double right)
     {
         if (right < left + SnowDrift.ColumnWidth) return;
+        // The work area is re-read once a second. Skip the surface update when it
+        // did not change: SetSurface resets a bank's motion and used to make the
+        // ground twitch every second with an auto-hiding taskbar.
+        if (_hasGround
+        && Math.Abs(_groundLeft - left) < 0.01
+        && Math.Abs(_groundBottom - bottom) < 0.01
+        && Math.Abs(_groundRight - right) < 0.01) return;
         _groundLeft = left;
         _groundBottom = bottom;
         _groundRight = right;
@@ -824,7 +1181,7 @@ public sealed class SnowEngine
         if (_ground == null)
         {
             _ground = new SnowDrift(IntPtr.Zero, string.Empty, _hasGround ? _groundLeft : 0,
-            _hasGround ? _groundBottom : Bottom, _hasGround ? _groundRight : _width, SnowDrift.MaxHeight,
+            _hasGround ? _groundBottom : Bottom, _hasGround ? _groundRight : _width, EffectiveDepth(true),
             _rand.NextDouble() * Math.PI * 2, _rand.NextDouble() * Math.PI * 2);
             _ground.Born = _time;
             _drifts.Insert(0, _ground);

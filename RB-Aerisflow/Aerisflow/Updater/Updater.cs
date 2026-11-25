@@ -344,8 +344,15 @@ public static class UpdateManager
     public static bool Deferred { get; private set; }
     public static bool IsStaged => StagedDir != null;
 
+    /// <summary>False when the user turned automatic updates off. Manual checks still work.</summary>
+    public static bool AutoCheckEnabled { get; private set; } = true;
+
+    /// <summary>True when the current download was started by the app, false when the user asked for it.</summary>
+    public static bool LastCheckWasAutomatic { get; private set; }
+
     private static readonly SemaphoreSlim Gate = new SemaphoreSlim(1, 1);
     private static System.Windows.Threading.DispatcherTimer? _timer;
+    private static bool _initialCheckQueued;
 
     public static bool UpdatesEnabled => File.Exists(Path.Combine(UpdateConfig.RootDir, "current.json"));
 
@@ -364,25 +371,80 @@ public static class UpdateManager
         AdoptStagedOnStartup();
         CleanupOldVersions();
 
-        _timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromHours(2) };
-        _timer.Tick += async (s, e) => await CheckNowAsync();
-        _timer.Start();
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(20));
-                await CheckNowAsync();
-            }
-            catch { }
-        });
+        AutoCheckEnabled = settings.AutoUpdate;
+        if (AutoCheckEnabled) StartPolling(true);
     }
 
-    public static async Task CheckNowAsync()
+    /// <summary>
+    /// Starts or stops background update checks. The choice is persisted so a
+    /// disabled auto-update never downloads anything behind the user's back.
+    /// </summary>
+    public static void SetAutoUpdate(bool enabled)
+    {
+        AutoCheckEnabled = enabled;
+        try
+        {
+            var settings = AppSettings.Load();
+            settings.AutoUpdate = enabled;
+            settings.Save();
+        }
+        catch { }
+
+        if (!enabled)
+        {
+            _timer?.Stop();
+            return;
+        }
+        StartPolling(false);
+    }
+
+    private static void StartPolling(bool startup)
+    {
+        if (!UpdatesEnabled || !AutoCheckEnabled) return;
+
+        if (_timer == null)
+        {
+            _timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromHours(2) };
+            _timer.Tick += async (s, e) =>
+            {
+                if (!AutoCheckEnabled) return;
+                await CheckNowAsync(true);
+            };
+        }
+        _timer.Start();
+
+        if (startup)
+        {
+            if (_initialCheckQueued) return;
+            _initialCheckQueued = true;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(20));
+                    if (AutoCheckEnabled) await CheckNowAsync(true);
+                }
+                catch { }
+            });
+        }
+        else
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (AutoCheckEnabled) await CheckNowAsync(true);
+                }
+                catch { }
+            });
+        }
+    }
+
+    public static async Task CheckNowAsync(bool automatic = false)
     {
         if (!UpdatesEnabled) return;
         if (!await Gate.WaitAsync(0)) return;
+        LastCheckWasAutomatic = automatic;
         try
         {
             var info = await Service.CheckAsync();

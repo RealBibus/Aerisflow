@@ -7,6 +7,7 @@ public sealed class AppSettings
 {
     public string Channel { get; set; } = "stable";
     public bool AutoStart { get; set; } = true;
+    public bool AutoUpdate { get; set; } = true;
     public double Intensity { get; set; } = 0.6;
     public double Opacity { get; set; } = 1.0;
     public bool Melt { get; set; }
@@ -20,16 +21,19 @@ public sealed class AppSettings
     public double MeltAfterSeconds { get; set; }
     public bool FullscreenOn { get; set; } = true;
     public bool Frost { get; set; } = true;
+    public bool Storm { get; set; }
     public int ModeIndex { get; set; }
+    public double DriftHeightLimit { get; set; } = 40;
+    public string WarmCursorHotkey { get; set; } = "Ctrl+Shift+M";
 
     public double Wetness { get; set; } = 0;
-    public double SnowHue { get; set; } = 210;
-    public double SnowSat { get; set; } = 0.45;
+    public double SnowHue { get; set; } = 205;
+    public double SnowSat { get; set; } = 0.12;
     public bool SeparateRainColor { get; set; }
-    public double RainHue { get; set; } = 215;
-    public double RainSat { get; set; } = 0.5;
-    public double MistHue { get; set; } = 210;
-    public double MistSat { get; set; } = 0.3;
+    public double RainHue { get; set; } = 205;
+    public double RainSat { get; set; } = 0.3;
+    public double MistHue { get; set; } = 205;
+    public double MistSat { get; set; } = 0.1;
 
     public static string PathFile => Path.Combine(UpdateConfig.RootDir, "settings.json");
 

@@ -56,7 +56,7 @@ public sealed class SnowDrift
     public double Top   { get; private set; }
     public double Right { get; private set; }
     public double[] Heights { get; private set; }
-    public double Depth { get; }
+    public double Depth { get; private set; }
 
     public double OffsetX { get; private set; }
     public double LiftY   { get; private set; }
@@ -218,6 +218,15 @@ public sealed class SnowDrift
         if (LiftY < 0.5) LiftY = 0.5;
         _liftVY = Math.Max(_liftVY, velocity);
         _suppressBreak = true;
+    }
+
+    /// <summary>Lightning shock: agitate the bank so it crumbles and bumps upward.</summary>
+    public void Shake(double strength)
+    {
+        if (!HasSnow) return;
+        double power = Math.Clamp(strength, 0, 10);
+        Agitation = Math.Max(Agitation, power);
+        BassHop(140 + 30 * power);
     }
 
     public void Step(double dt)
@@ -412,6 +421,21 @@ public sealed class SnowDrift
         }
     }
 
+    /// <summary>Changes the cap at runtime and trims any bank above it.</summary>
+    public void SetDepth(double depth)
+    {
+        depth = Math.Max(1.0, depth);
+        if (Math.Abs(Depth - depth) < 0.01) return;
+        Depth = depth;
+        BuildCapacity();
+        for (int i = 0; i < Heights.Length; i++)
+        {
+            double ceiling = Math.Min(Depth * 1.15, _capacity[i]);
+            if (Heights[i] > ceiling) Heights[i] = ceiling;
+            if (Heights[i] < 0) Heights[i] = 0;
+        }
+    }
+
     public double Fill(int column)
     {
         if (column < 0 || column >= _capacity.Length) return 0;
@@ -603,12 +627,34 @@ public sealed class SnowDrift
         _spillRight = 0;
     }
 
-    public void Melt(double dt)
+    public void Melt(double dt, double rate = 0.12)
     {
-        double keep = Math.Exp(-dt * 0.12);
+        double keep = Math.Exp(-dt * rate);
         for (int i = 0; i < Heights.Length; i++)
         {
             Heights[i] *= keep;
+            if (Heights[i] < 0.05) Heights[i] = 0;
+        }
+    }
+
+    /// <summary>Melts only the part of the bank touched by the warm cursor halo.</summary>
+    public void MeltAt(double worldX, double worldY, double radius, double dt)
+    {
+        if (!HasSnow || radius <= 0) return;
+        double radiusSq = radius * radius;
+        for (int i = 0; i < Heights.Length; i++)
+        {
+            double h = Heights[i];
+            if (h <= 0.05) continue;
+            double px = SurfaceLeft + (i + 0.5) * ColumnWidth;
+            double py = SurfaceTop - h * 0.5;
+            double dx = px - worldX;
+            double dy = py - worldY;
+            double distSq = dx * dx + dy * dy;
+            if (distSq >= radiusSq) continue;
+
+            double falloff = 1.0 - Math.Sqrt(distSq) / radius;
+            Heights[i] *= Math.Exp(-dt * (0.8 + 4.0 * falloff));
             if (Heights[i] < 0.05) Heights[i] = 0;
         }
     }

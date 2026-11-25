@@ -8,6 +8,7 @@ public sealed class WindowRect
 {
     public IntPtr Handle;
     public string ClassName = string.Empty;
+    public bool Topmost;
     public double Left;
     public double Top;
     public double Right;

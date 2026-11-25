@@ -10,6 +10,21 @@ public enum ParticlePreset : byte
     Powder,
     Lump,
     Blizzard,
+    Leaf,
+    Sakura,
+}
+
+public enum FallingKind : byte
+{
+    Snow,
+    Leaves,
+    Sakura,
+}
+
+public static class ParticlePresetExtensions
+{
+    public static bool IsLeaf(this ParticlePreset preset) =>
+        preset == ParticlePreset.Leaf || preset == ParticlePreset.Sakura;
 }
 
 public readonly struct ParticlePresetData
@@ -51,6 +66,8 @@ public readonly struct ParticlePresetData
         ParticlePreset.Near => new ParticlePresetData(2.6, 4.0, 46, 88, 0.56, 0.82, 6, 20, 0.2, 0.8),
         ParticlePreset.Powder => new ParticlePresetData(0.6, 2.4, 28, 64, 0.46, 0.74, 2, 8, 0.3, 0.9),
         ParticlePreset.Blizzard => new ParticlePresetData(0.35, 1.25, 26, 58, 0.30, 0.58, 8, 26, 0.35, 1.5),
+        ParticlePreset.Leaf => new ParticlePresetData(3.2, 5.8, 17, 34, 0.70, 0.95, 10, 28, 0.45, 1.2),
+        ParticlePreset.Sakura => new ParticlePresetData(2.8, 5.0, 14, 28, 0.75, 1.00, 12, 30, 0.4, 1.1),
         _ => new ParticlePresetData(1.0, 8.0, 34, 78, 0.55, 0.9, 2, 10, 0.25, 0.8),
     };
 
@@ -86,4 +103,9 @@ public struct Flake
     public double SmokeBaseAlpha;
     public double SpawnY;
     public double Wet;
+
+    public double Spin;
+    public double SpinSpeed;
+    public double LeafFade;
+    public double LeafBaseAlpha;
 }

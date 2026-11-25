@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Aerisflow.Native;
+using Vortice;
 using Vortice.DCommon;
 using Vortice.Direct2D1;
 using Vortice.Direct3D11;
@@ -54,11 +55,16 @@ public sealed class GpuSnowOverlay : IDisposable
     private ID2D1SolidColorBrush? _rainBrush;
     private ID2D1RadialGradientBrush? _flakeBrush;
     private ID2D1RadialGradientBrush? _mistBrush;
+    private ID2D1RadialGradientBrush? _warmBrush;
+    private ID2D1SolidColorBrush? _flashBrush;
+    private ID2D1SolidColorBrush? _leafBrush;
+    private ID2D1SolidColorBrush? _sakuraBrush;
 
     private readonly FrostField _frost = new FrostField();
     private readonly MistField _mist = new MistField();
     private readonly FullscreenWatcher _fullscreen = new FullscreenWatcher();
-    private ID2D1PathGeometry[] _branchGeoms = Array.Empty<ID2D1PathGeometry>();
+    private readonly SystemPopupWatcher _popups = new SystemPopupWatcher();
+    private ID2D1PathGeometry?[] _branchGeoms = Array.Empty<ID2D1PathGeometry?>();
     private int[] _branchShape = Array.Empty<int>();
     private float[] _branchHead = Array.Empty<float>();
     private readonly List<ScrapeSpark> _sparks = new List<ScrapeSpark>();
@@ -66,6 +72,8 @@ public sealed class GpuSnowOverlay : IDisposable
     private double _lastCursorX = double.NaN;
     private double _lastCursorY = double.NaN;
     private int _paletteRev = -1;
+    private bool _needsRebuild;
+    private long _lastRebuildAttempt;
     private int _monitorLeft;
     private int _monitorTop;
     private int _monitorWidth;
@@ -80,7 +88,6 @@ public sealed class GpuSnowOverlay : IDisposable
 
     private bool _hideLayer => _engine.IsFullscreenHidden;
 
-    public event Action? Failed;
     public IntPtr Handle => _hwnd;
 
     private GpuSnowOverlay(SnowEngine engine)
@@ -162,9 +169,11 @@ public sealed class GpuSnowOverlay : IDisposable
             long lastGeometry = last;
             long lastRaise = last;
             long lastFullscreen = last;
+            long lastZOrder = last;
             double geometryInterval = freq;
             double raiseInterval = freq * 0.2;
             double fullscreenInterval = freq * 0.2;
+            double zOrderInterval = freq * 0.25;
 
             while (!_stop.IsSet)
             {
@@ -187,6 +196,13 @@ public sealed class GpuSnowOverlay : IDisposable
                 {
                     lastFullscreen = now;
                     _engine.IsFullscreenAppActive = _fullscreen.Check(_hwnd);
+                    _popups.Check(_hwnd);
+                    _engine.IsSystemPopupActive = _popups.IsOpen;
+                }
+                if (now - lastZOrder >= zOrderInterval)
+                {
+                    lastZOrder = now;
+                    _tracker?.Refresh();
                 }
 
                 if (frameDt > 0)
@@ -201,7 +217,9 @@ public sealed class GpuSnowOverlay : IDisposable
                     _engine.WindNow, _engine.Intensity * _engine.ModeIntensityBoost,
                     _engine.Storm, _engine.MistEnabled && !_hideLayer, _engine.BassLevel);
                     UpdateSparks(stepDt);
-                    RenderFrame();
+                    // A lost D2D/D3D frame must never end the render loop; retry
+                    // on later frames instead of leaving a permanently blank layer.
+                    RenderFrameSafely();
                 }
 
                 int targetFps = _engine.TargetFps;
@@ -226,9 +244,6 @@ public sealed class GpuSnowOverlay : IDisposable
         catch (Exception ex)
         {
             Debug.WriteLine("GPU overlay stopped: " + ex);
-            var failed = Failed;
-            if (failed != null)
-            System.Windows.Application.Current?.Dispatcher.BeginInvoke(failed);
         }
         finally
         {
@@ -321,8 +336,12 @@ public sealed class GpuSnowOverlay : IDisposable
     private void RaiseOverlay()
     {
         if (_hwnd == IntPtr.Zero) return;
-        if (NativeMethods.OwnWindowIsForeground(_hwnd)) return;
-        if (LowestOpenPopup() != IntPtr.Zero) return;
+
+        // Snow must stay visible over the taskbar, menus and flyouts. Anything
+        // that lowers the layer here used to leave it behind a closed/stale popup.
+        if (!NativeMethods.IsWindowVisible(_hwnd))
+        NativeMethods.ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
+
         NativeMethods.SetWindowPos(
         _hwnd,
         NativeMethods.HWND_TOPMOST,
@@ -331,45 +350,49 @@ public sealed class GpuSnowOverlay : IDisposable
         NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
     }
 
-    private static IntPtr LowestOpenPopup()
+    private bool RenderFrameSafely()
     {
-        IntPtr taskbar = OverlayNative.FindWindow("Shell_TrayWnd", null);
-        uint shellProcess = 0;
-        if (taskbar != IntPtr.Zero) OverlayNative.GetWindowThreadProcessId(taskbar, out shellProcess);
-        IntPtr lowest = IntPtr.Zero;
-        IntPtr window = OverlayNative.GetTopWindow(IntPtr.Zero);
-        while (window != IntPtr.Zero)
+        if (_needsRebuild)
         {
-            uint ex = (uint)OverlayNative.GetWindowLongPtr(window, -20).ToInt64();
-            if ((ex & WS_EX_TOPMOST) == 0) break;
-            if ((ex & WS_EX_TRANSPARENT) == 0 && OverlayNative.IsWindowVisible(window) && !IsCloaked(window))
-            {
-                string cls = ClassName(window);
-                OverlayNative.GetWindowThreadProcessId(window, out uint process);
-                bool popup = cls == "#32768"
-                || cls == "tooltips_class32"
-                || (shellProcess != 0 && process == shellProcess
-                && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd");
-                if (!popup) break;
-                lowest = window;
-            }
-            window = OverlayNative.GetWindow(window, 2);
+            long now = Environment.TickCount64;
+            if (now - _lastRebuildAttempt < 1000) return false;
+            _lastRebuildAttempt = now;
+            return RecreateRenderResources();
         }
-        return lowest;
+
+        try
+        {
+            RenderFrame();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("GPU frame lost, rebuilding: " + ex);
+            _needsRebuild = true;
+            _lastRebuildAttempt = Environment.TickCount64;
+            return RecreateRenderResources();
+        }
     }
 
-    private static bool IsCloaked(IntPtr window)
+    private bool RecreateRenderResources()
     {
-        int cloaked = 0;
-        int hr = OverlayNative.DwmGetWindowAttribute(window, 14, ref cloaked, sizeof(int));
-        return hr == 0 && cloaked != 0;
-    }
-
-    private static string ClassName(IntPtr window)
-    {
-        var sb = new StringBuilder(256);
-        int n = OverlayNative.GetClassName(window, sb, sb.Capacity);
-        return n > 0 ? sb.ToString() : string.Empty;
+        try
+        {
+            DisposeResources();
+            Thread.Sleep(100);
+            CreateDeviceResources();
+            NativeMethods.ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
+            _tracker = new WindowTracker(_hwnd, _monitorLeft, _monitorTop, _dipPerPixel);
+            _tracker.Start();
+            RaiseOverlay();
+            _needsRebuild = false;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine("GPU rebuild failed: " + ex);
+            return false;
+        }
     }
 
     private void CreateDeviceResources()
@@ -413,8 +436,25 @@ public sealed class GpuSnowOverlay : IDisposable
         _d2dContext = _d2dDevice.CreateDeviceContext(DeviceContextOptions.None);
         RebindTargetBitmap();
 
-        _frostBrush = _d2dContext.CreateSolidColorBrush(new Color4(0.83f, 0.93f, 1.00f, 1.0f));
-        _sparkBrush = _d2dContext.CreateSolidColorBrush(new Color4(0.95f, 0.98f, 1.00f, 1.0f));
+        _frostBrush = _d2dContext.CreateSolidColorBrush(new Color4(0.94f, 0.96f, 0.98f, 1.0f));
+        _sparkBrush = _d2dContext.CreateSolidColorBrush(new Color4(1.00f, 0.98f, 0.94f, 1.0f));
+        _flashBrush = _d2dContext.CreateSolidColorBrush(new Color4(0.92f, 0.96f, 1.00f, 1.0f));
+        _leafBrush = _d2dContext.CreateSolidColorBrush(new Color4(0.54f, 0.72f, 0.30f, 1.0f));
+        _sakuraBrush = _d2dContext.CreateSolidColorBrush(new Color4(1.00f, 0.70f, 0.82f, 1.0f));
+
+        var warm = Hsl(34, 0.90, 0.66);
+        var warmStops = new[]
+        {
+            new Vortice.Direct2D1.GradientStop(0f, new Color4(warm.R, warm.G, warm.B, 0.85f)),
+            new Vortice.Direct2D1.GradientStop(0.35f, new Color4(warm.R, warm.G, warm.B, 0.28f)),
+            new Vortice.Direct2D1.GradientStop(1f, new Color4(warm.R, warm.G, warm.B, 0f)),
+        };
+        using (var warmCollection = _d2dContext.CreateGradientStopCollection(warmStops))
+        {
+            _warmBrush = _d2dContext.CreateRadialGradientBrush(
+            new RadialGradientBrushProperties(new Vector2(0.5f, 0.5f), Vector2.Zero, 0.5f, 0.5f),
+            warmCollection);
+        }
 
         _paletteRev = -1;
         ApplyPalette();
@@ -446,7 +486,7 @@ public sealed class GpuSnowOverlay : IDisposable
         return ((float)(r + m), (float)(g + m), (float)(b + m));
     }
 
-        private void ApplyPalette()
+    private void ApplyPalette()
     {
         if (_d2dContext == null) return;
         if (_paletteRev == _engine.PaletteRevision) return;
@@ -568,6 +608,8 @@ public sealed class GpuSnowOverlay : IDisposable
 
         DrawFrost(context, opacity);
         DrawSparks(context, opacity);
+        DrawWarmCursor(context, opacity);
+        DrawLightning(context, opacity);
 
         context.Transform = Matrix3x2.Identity;
         var drawResult = context.EndDraw();
@@ -600,6 +642,53 @@ public sealed class GpuSnowOverlay : IDisposable
             * Matrix3x2.CreateTranslation(b.X - rx, y - ry);
             context.FillEllipse(new Ellipse(new Vector2(b.X, y), rx, ry), brush);
         }
+    }
+
+    private void DrawLightning(ID2D1DeviceContext context, double opacity)
+    {
+        double flash = Math.Clamp(_engine.Flash, 0, 1);
+        if (flash <= 0.001 || _flashBrush == null) return;
+
+        var brush = _flashBrush;
+        brush.Opacity = (float)(0.26 * flash * opacity);
+        context.FillRectangle(
+            new RawRectF(0, 0, (float)_engine.Width, (float)(_engine.Bottom - _engine.Top)), brush);
+
+        // The bolt itself lives only in the brightest part of the flash.
+        if (flash < 0.35) return;
+
+        float targetX = (float)_engine.FlashX;
+        float targetY = (float)_engine.FlashY;
+        int seed = _engine.FlashSeed;
+        float startX = Math.Clamp(targetX + ((seed * 17) % 9 - 4) * 45f, 12f, (float)_engine.Width - 12f);
+
+        brush.Opacity = (float)(0.95 * flash * opacity);
+        float prevX = startX;
+        float prevY = 0;
+        for (int i = 1; i <= 7; i++)
+        {
+            float t = i / 7f;
+            float x = startX + (targetX - startX) * t + ((seed + i * 37) % 13 - 6) * 3.5f;
+            float y = targetY * t;
+            context.DrawLine(new Vector2(prevX, prevY), new Vector2(x, y), brush, i < 5 ? 2.4f : 1.5f);
+            prevX = x;
+            prevY = y;
+        }
+    }
+
+    private void DrawWarmCursor(ID2D1DeviceContext context, double opacity)
+    {
+        var brush = _warmBrush;
+        if (brush == null || !_engine.WarmCursorActive) return;
+
+        float radius = (float)SnowEngine.WarmCursorRadius;
+        float x = (float)_engine.WarmCursorX;
+        float y = (float)_engine.WarmCursorY;
+        brush.Opacity = (float)(0.34 * opacity);
+        brush.Transform =
+            Matrix3x2.CreateScale(radius * 2f, radius * 2f)
+            * Matrix3x2.CreateTranslation(x - radius, y - radius);
+        context.FillEllipse(new Ellipse(new Vector2(x, y), radius, radius), brush);
     }
 
     private void DrawSparks(ID2D1DeviceContext context, double opacity)
@@ -696,6 +785,13 @@ public sealed class GpuSnowOverlay : IDisposable
         double x = f.PrevX + (f.X - f.PrevX) * alpha;
         double y = f.PrevY + (f.Y - f.PrevY) * alpha;
 
+        if (f.Preset.IsLeaf())
+        {
+            var leafBrush = f.Preset == ParticlePreset.Sakura ? _sakuraBrush : _leafBrush;
+            if (leafBrush != null) DrawLeaf(context, f, leafBrush, a, (float)x, (float)y);
+            return;
+        }
+
         if (f.MoteLife > 0)
         {
             float r = (float)Math.Max(0.3, f.R);
@@ -739,6 +835,23 @@ public sealed class GpuSnowOverlay : IDisposable
         context.FillEllipse(new Ellipse(new Vector2((float)x, (float)y), rx, ry), brush);
     }
 
+    private void DrawLeaf(ID2D1DeviceContext context, Flake f,
+    ID2D1SolidColorBrush brush, double opacity, float x, float y)
+    {
+        brush.Opacity = (float)Math.Clamp(opacity, 0, 1);
+        float rx = Math.Max(0.4f, (float)f.R);
+        float flatness = f.Preset == ParticlePreset.Sakura ? 0.72f : 0.48f;
+        float ry = Math.Max(0.4f, rx * flatness);
+        var center = new Vector2(x, y);
+
+        // The brush transform only moves gradients; a solid leaf needs the
+        // geometry transform to follow its spin around the particle centre.
+        var baseTransform = context.Transform;
+        context.Transform = Matrix3x2.CreateRotation((float)f.Spin, center) * baseTransform;
+        context.FillEllipse(new Ellipse(center, rx, ry), brush);
+        context.Transform = baseTransform;
+    }
+
     private void DrawFrost(ID2D1DeviceContext context, double opacity)
     {
         double amount = _engine.FrostAmount;
@@ -779,7 +892,7 @@ public sealed class GpuSnowOverlay : IDisposable
             _branchGeoms[i]?.Dispose();
             _branchGeoms[i] = null;
         }
-        _branchGeoms = Array.Empty<ID2D1PathGeometry>();
+        _branchGeoms = Array.Empty<ID2D1PathGeometry?>();
         _branchShape = Array.Empty<int>();
         _branchHead = Array.Empty<float>();
     }
@@ -793,7 +906,7 @@ public sealed class GpuSnowOverlay : IDisposable
         if (_branchGeoms.Length != branches.Count)
         {
             ClearFrostGeometries();
-            _branchGeoms = new ID2D1PathGeometry[branches.Count];
+            _branchGeoms = new ID2D1PathGeometry?[branches.Count];
             _branchShape = new int[branches.Count];
             _branchHead = new float[branches.Count];
         }
@@ -841,6 +954,8 @@ public sealed class GpuSnowOverlay : IDisposable
         if (!NativeMethods.GetCursorPos(out var point)) return;
         double x = (point.X - _monitorLeft) * _dipPerPixel;
         double y = (point.Y - _monitorTop) * _dipPerPixel;
+        _engine.WarmCursorX = x;
+        _engine.WarmCursorY = y;
 
         if (double.IsNaN(_lastCursorX))
         {
@@ -909,8 +1024,12 @@ public sealed class GpuSnowOverlay : IDisposable
         _composition?.Dispose(); _composition = null;
         ClearFrostGeometries();
         _sparkBrush?.Dispose(); _sparkBrush = null;
+        _flashBrush?.Dispose(); _flashBrush = null;
+        _leafBrush?.Dispose(); _leafBrush = null;
+        _sakuraBrush?.Dispose(); _sakuraBrush = null;
         _frostBrush?.Dispose(); _frostBrush = null;
         _mistBrush?.Dispose(); _mistBrush = null;
+        _warmBrush?.Dispose(); _warmBrush = null;
         _flakeBrush?.Dispose(); _flakeBrush = null;
         _rainBrush?.Dispose(); _rainBrush = null;
         _bankBrush?.Dispose(); _bankBrush = null;

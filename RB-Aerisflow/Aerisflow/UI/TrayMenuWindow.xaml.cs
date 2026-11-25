@@ -12,12 +12,13 @@ namespace Aerisflow.UI;
 
 public partial class TrayMenuWindow : Window
 {
-    private static readonly string[] Modes = { "Auto", "Calm", "Storm" };
+    private static readonly string[] Modes = { "Auto", "Calm", "Storm", "Leaves", "Sakura" };
     private static readonly string[] PrecipNames = { "Snow", "Sleet", "Rain" };
-    private const double DefSnowHue = 210;
-    private const double DefSnowSat = 0.45;
-    private const double DefRainHue = 215;
-    private const double DefMistHue = 210;
+    private const double DefSnowHue = 205;
+    private const double DefSnowSat = 0.12;
+    private const double DefRainHue = 205;
+    private const double DefMistHue = 205;
+    private static readonly double[] MeltDelays = { 30, 60, 120, 600, 0 };
     private readonly SnowEngine _engine;
     private readonly Action _onExit;
     private readonly AppSettings _settings;
@@ -27,6 +28,8 @@ public partial class TrayMenuWindow : Window
     private int _modeIndex;
     private int _precipIndex;
     private bool _checking;
+    private bool _capturingHotkey;
+    private string _previousHotkey = "Ctrl+Shift+M";
 
     public TrayMenuWindow(SnowEngine engine, Action onExit)
     {
@@ -47,6 +50,7 @@ public partial class TrayMenuWindow : Window
         _engine.MeltAfterSeconds = _settings.MeltAfterSeconds;
         _engine.FullscreenMode = _settings.FullscreenOn ? FullscreenOverlayMode.On : FullscreenOverlayMode.Off;
         _engine.FrostEnabled = _settings.Frost;
+        _engine.DriftHeightLimit = _settings.DriftHeightLimit;
         _engine.SnowHue = _settings.SnowHue;
         _engine.SnowSat = _settings.SnowSat;
         _engine.RainHue = _settings.RainHue;
@@ -87,6 +91,16 @@ public partial class TrayMenuWindow : Window
         };
         WindSwingValue.Text = $"{(int)Math.Round(WindSwingSlider.Value * 100)}%";
 
+        DriftHeightSlider.Value = Math.Clamp(_engine.DriftHeightLimit,
+        DriftHeightSlider.Minimum, DriftHeightSlider.Maximum);
+        DriftHeightSlider.ValueChanged += (_, e) =>
+        {
+            _engine.DriftHeightLimit = e.NewValue;
+            DriftHeightValue.Text = $"{(int)Math.Round(e.NewValue)} px";
+            SaveSettings();
+        };
+        DriftHeightValue.Text = $"{(int)Math.Round(DriftHeightSlider.Value)} px";
+
         BassSlider.Value = Math.Clamp(_settings.BassReaction, 0, 1);
         BassSlider.ValueChanged += (_, e) =>
         {
@@ -111,6 +125,11 @@ public partial class TrayMenuWindow : Window
         ModeValue.Text = Modes[_modeIndex];
         ApplyMode();
 
+        _engine.Storm = _settings.Storm;
+        StormToggle.IsChecked = _settings.Storm;
+        StormToggle.Checked += (_, _) => { _engine.Storm = true; SaveSettings(); };
+        StormToggle.Unchecked += (_, _) => { _engine.Storm = false; SaveSettings(); };
+
         FrostToggle.IsChecked = _engine.FrostEnabled;
         FrostToggle.Checked += (_, _) => { _engine.FrostEnabled = true; SaveSettings(); };
         FrostToggle.Unchecked += (_, _) => { _engine.FrostEnabled = false; SaveSettings(); };
@@ -120,9 +139,23 @@ public partial class TrayMenuWindow : Window
         MistToggle.Unchecked += (_, _) => { _engine.MistEnabled = false; SaveSettings(); };
 
         MeltToggle.IsChecked = _engine.Melt;
-        MeltToggle.Checked += (_, _) => { _engine.Melt = true; SaveSettings(); };
-        MeltToggle.Unchecked += (_, _) => { _engine.Melt = false; SaveSettings(); };
-        MeltAfterValue.Text = _engine.MeltAfterSeconds > 0 ? _engine.MeltAfterSeconds + "s" : "Off";
+        MeltToggle.Checked += (_, _) =>
+        {
+            _engine.Melt = true;
+            MeltAfterHit.Visibility = Visibility.Visible;
+            SaveSettings();
+        };
+        MeltToggle.Unchecked += (_, _) =>
+        {
+            _engine.Melt = false;
+            MeltAfterHit.Visibility = Visibility.Collapsed;
+            SaveSettings();
+        };
+        MeltAfterHit.Visibility = _engine.Melt ? Visibility.Visible : Visibility.Collapsed;
+        MeltAfterValue.Text = FormatMeltDelay(_engine.MeltAfterSeconds);
+
+        _previousHotkey = string.IsNullOrWhiteSpace(_settings.WarmCursorHotkey) ? "Ctrl+Shift+M" : _settings.WarmCursorHotkey;
+        WarmCursorValue.Text = FormatWarmCursor();
 
         SnowHueSlider.Value = Math.Clamp(_settings.SnowHue, 0, 360);
         SnowHueSlider.ValueChanged += (_, e) =>
@@ -180,6 +213,18 @@ public partial class TrayMenuWindow : Window
         AutoStartToggle.Checked += (_, _) => { _settings.AutoStart = true; UpdateManager.ApplyAutoStart(true); _settings.Save(); };
         AutoStartToggle.Unchecked += (_, _) => { _settings.AutoStart = false; UpdateManager.ApplyAutoStart(false); _settings.Save(); };
 
+        AutoUpdateToggle.IsChecked = _settings.AutoUpdate;
+        AutoUpdateToggle.Checked += (_, _) =>
+        {
+            UpdateManager.SetAutoUpdate(true);
+            UpdateStatusValue.Text = "On";
+        };
+        AutoUpdateToggle.Unchecked += (_, _) =>
+        {
+            UpdateManager.SetAutoUpdate(false);
+            UpdateStatusValue.Text = "Manual only";
+        };
+
         BetaToggle.IsChecked = _settings.Channel == "beta";
         BetaToggle.Checked += (_, _) => { _settings.Channel = "beta"; UpdateManager.Service.Channel = "beta"; _settings.Save(); };
         BetaToggle.Unchecked += (_, _) => { _settings.Channel = "stable"; UpdateManager.Service.Channel = "stable"; _settings.Save(); };
@@ -190,6 +235,7 @@ public partial class TrayMenuWindow : Window
         UpdateManager.StageProgress += OnStageProgress;
         UpdateManager.StageCompleted += OnStageCompleted;
         if (UpdateManager.Pending != null) ShowUpdateCard(UpdateManager.Pending);
+        if (!_settings.AutoUpdate && UpdateManager.Pending == null) UpdateStatusValue.Text = "Manual only";
 
         ClearButton.Click += (_, _) => _engine.Clear();
         QuitButton.Click += (_, _) => { _closing = true; _onExit(); };
@@ -231,8 +277,8 @@ public partial class TrayMenuWindow : Window
         RainHueSlider.Value = DefSnowHue;
         MistHueSlider.Value = DefMistHue;
 
-        _engine.RainSat = 0.5;
-        _engine.MistSat = 0.3;
+        _engine.RainSat = 0.3;
+        _engine.MistSat = 0.1;
 
         SaveSettings();
     }
@@ -241,6 +287,8 @@ public partial class TrayMenuWindow : Window
     {
         _settings.Intensity = _engine.Intensity;
         _settings.Opacity = _engine.Opacity;
+        _settings.AutoUpdate = AutoUpdateToggle.IsChecked == true;
+        _settings.WarmCursorHotkey = string.IsNullOrWhiteSpace(_previousHotkey) ? "Ctrl+Shift+M" : _previousHotkey;
         _settings.Melt = _engine.Melt;
         _settings.Wind = _engine.Wind;
         _settings.WindSwing = _engine.WindSwing;
@@ -251,7 +299,9 @@ public partial class TrayMenuWindow : Window
         _settings.MeltAfterSeconds = _engine.MeltAfterSeconds;
         _settings.FullscreenOn = _engine.FullscreenMode == FullscreenOverlayMode.On;
         _settings.Frost = _engine.FrostEnabled;
+        _settings.Storm = _engine.Storm;
         _settings.ModeIndex = _modeIndex;
+        _settings.DriftHeightLimit = _engine.DriftHeightLimit;
 
         _settings.Wetness = _engine.Wetness;
         _settings.SnowHue = _engine.SnowHue;
@@ -280,8 +330,11 @@ public partial class TrayMenuWindow : Window
     {
         UpdateProgress.Value = 1;
         UpdateStatusValue.Text = "Ready · installs on shutdown";
-        UpdateNotesText.Text = "The update is downloaded. It will be installed automatically " +
-        "when you sign out, shut down or exit Aerisflow.";
+        string how = UpdateManager.LastCheckWasAutomatic
+        ? "downloaded automatically"
+        : "downloaded after your permission";
+        UpdateNotesText.Text = $"The update was {how}. It will be installed when you sign out, " +
+        "shut down or exit Aerisflow.";
     });
 
     private void ShowUpdateCard(UpdateInfo info)
@@ -407,27 +460,7 @@ public partial class TrayMenuWindow : Window
 
     private void ApplyMode()
     {
-        switch (Modes[_modeIndex])
-        {
-            case "Storm":
-            _engine.ModeIntensityBoost = 2.0;
-            _engine.ModeSpeedBoost = 2.0;
-            _engine.Wind = 40;
-            _engine.Storm = true;
-            break;
-            case "Calm":
-            _engine.ModeIntensityBoost = 0.5;
-            _engine.ModeSpeedBoost = 0.7;
-            _engine.Wind = 0;
-            _engine.Storm = false;
-            break;
-            default:
-            _engine.ModeIntensityBoost = 1.0;
-            _engine.ModeSpeedBoost = 1.0;
-            _engine.Wind = 0;
-            _engine.Storm = false;
-            break;
-        }
+        _engine.ApplyMode(_modeIndex);
     }
 
     private void ModeHit_MouseUp(object sender, MouseButtonEventArgs e)
@@ -464,13 +497,61 @@ public partial class TrayMenuWindow : Window
 
     private void MeltAfterHit_MouseUp(object sender, MouseButtonEventArgs e)
     {
-        double[] values = { 0, 30, 120, 600 };
-        int index = Array.IndexOf(values, _engine.MeltAfterSeconds);
-        if (index < 0) index = 0;
-        index = (index + 1) % values.Length;
-        _engine.MeltAfterSeconds = values[index];
-        MeltAfterValue.Text = index == 0 ? "Off" : values[index] + "s";
+        int index = Array.IndexOf(MeltDelays, _engine.MeltAfterSeconds);
+        if (index < 0) index = MeltDelays.Length - 1;
+        index = (index + 1) % MeltDelays.Length;
+        _engine.MeltAfterSeconds = MeltDelays[index];
+        MeltAfterValue.Text = FormatMeltDelay(_engine.MeltAfterSeconds);
         SaveSettings();
+    }
+
+    private static string FormatMeltDelay(double seconds)
+    => seconds <= 0 ? "Off · as needed" : seconds + "s";
+
+    private string FormatWarmCursor()
+    => (_engine.WarmCursorActive ? "On · " : "Off · ") + _previousHotkey;
+
+    private void WarmCursorHit_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        _capturingHotkey = true;
+        WarmCursorValue.Text = "Press keys…";
+        WarmCursorHit.Focus();
+        Keyboard.Focus(WarmCursorHit);
+    }
+
+    private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (!_capturingHotkey) return;
+        e.Handled = true;
+
+        if (e.Key == Key.Escape)
+        {
+            _capturingHotkey = false;
+            WarmCursorValue.Text = FormatWarmCursor();
+            return;
+        }
+
+        if (e.Key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt
+        or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
+
+        var modifiers = Keyboard.Modifiers;
+        string combo =
+        (modifiers.HasFlag(ModifierKeys.Control) ? "Ctrl+" : "") +
+        (modifiers.HasFlag(ModifierKeys.Alt) ? "Alt+" : "") +
+        (modifiers.HasFlag(ModifierKeys.Shift) ? "Shift+" : "") +
+        (modifiers.HasFlag(ModifierKeys.Windows) ? "Win+" : "") +
+        e.Key;
+
+        _capturingHotkey = false;
+        if (App.SetWarmCursorHotkey(combo))
+        {
+            _previousHotkey = combo;
+            WarmCursorValue.Text = FormatWarmCursor();
+        }
+        else
+        {
+            WarmCursorValue.Text = "Busy · " + _previousHotkey;
+        }
     }
 
     private void CloseMenu()
