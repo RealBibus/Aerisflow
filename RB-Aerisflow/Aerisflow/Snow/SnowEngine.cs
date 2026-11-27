@@ -50,6 +50,14 @@ public sealed class SnowEngine
     private double EffectiveDepth(bool ground) =>
         Math.Min(ground ? SnowDrift.MaxHeight : SnowDrift.LedgeDepth, _driftHeightLimit);
 
+    private static double VisibleWidth(IReadOnlyList<(double Left, double Right)> segments)
+    {
+        double total = 0;
+        for (int i = 0; i < segments.Count; i++)
+        total += Math.Max(0, segments[i].Right - segments[i].Left);
+        return total;
+    }
+
     private static readonly HashSet<string> UnshakeableClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
@@ -84,6 +92,7 @@ public sealed class SnowEngine
     private double _driftHeightLimit = 40.0;
     private volatile bool _replaceParticles;
     private volatile bool _pendingDriftDepth;
+    private volatile bool _clearRequested;
 
     private double _wetness;
     private double _snowHue = 205;
@@ -317,22 +326,9 @@ public sealed class SnowEngine
             return;
         }
 
-        bool taskbarTracked = false;
-        for (int i = 0; i < _windows.Count; i++)
-        {
-            if (IsTaskbar(_windows[i])) { taskbarTracked = true; break; }
-        }
-        if (taskbarTracked)
-        {
-            // The real taskbar is a tracked surface now; the invisible work-area
-            // bank would otherwise grow a second, overlapping heap at the same edge.
-            if (_ground != null)
-            {
-                _drifts.Remove(_ground);
-                _ground = null;
-            }
-        }
-        else EnsureGround();
+        // Shell surfaces are no longer tracked as ledges, so the work-area
+        // ground is the only floor bank and cannot overlap a taskbar bank.
+        EnsureGround();
 
         var seen = _seen;
         for (int wi = 0; wi < _windows.Count; wi++)
@@ -341,6 +337,25 @@ public sealed class SnowEngine
             seen.Add(w.Handle);
             var visible = VisibleSegments(wi);
             var drift = FindDrift(w.Handle);
+
+            // A window covered by another one is still tracked, but its ledge is
+            // gone. Drop the bank instead of silently clipping it away.
+            if (VisibleWidth(visible) < 1.0)
+            {
+                if (drift != null)
+                {
+                    drift.CoveredFor += dt;
+                    if (drift.CoveredFor >= 0.15)
+                    {
+                        Shed(drift, drift.Volume, 0.15, drift.LastVX, drift.LastVY, 0);
+                        _drifts.Remove(drift);
+                    }
+                }
+                continue;
+            }
+
+            if (drift != null) drift.CoveredFor = 0;
+
             if (drift == null)
             {
                 drift = new SnowDrift(w.Handle, w.ClassName, w.Left, w.Top, w.Right, EffectiveDepth(false),
@@ -395,6 +410,15 @@ public sealed class SnowEngine
         if (dt <= 0) return;
         _time += dt;
 
+        if (_clearRequested)
+        {
+            _clearRequested = false;
+            _flakes.Clear();
+            _recycleIndex = 0;
+            for (int i = 0; i < _drifts.Count; i++)
+            Shed(_drifts[i], _drifts[i].Volume, 0.15, _drifts[i].LastVX, _drifts[i].LastVY, 0, true);
+            ResetDrifts();
+        }
         if (_replaceParticles)
         {
             _replaceParticles = false;
@@ -720,6 +744,7 @@ public sealed class SnowEngine
             Wet = wet,
             Spin = _rand.NextDouble() * Math.PI * 2,
             SpinSpeed = preset.IsLeaf() ? (_rand.NextDouble() * 2.0 - 1.0) * 1.8 : 0,
+            NoLanding = false,
         };
     }
 
@@ -737,7 +762,7 @@ public sealed class SnowEngine
             leaf.Y = Top - leaf.R - _rand.NextDouble() * 40;
             leaf.PrevY = leaf.Y;
             leaf.VY = leaf.FallSpeed * 0.4;
-            _flakes.Add(leaf);
+            AddFlake(leaf);
             return;
         }
 
@@ -769,9 +794,9 @@ public sealed class SnowEngine
             f.VX = 6.0 + _rand.NextDouble() * 14.0;
         }
         f.Y = Top - f.R - _rand.NextDouble() * 40;
-        f.PrevY = f.Y;
         f.VY = f.FallSpeed;
-        _flakes.Add(f);
+        f.PrevY = f.Y;
+        AddFlake(f);
     }
 
     private bool UpdateFlake(ref Flake f, double dt, double gust, double kick, double impact)
@@ -867,7 +892,7 @@ public sealed class SnowEngine
             }
             if (f.Y > Bottom)
             {
-                if (!ShowDrifts) return false;
+                if (!ShowDrifts || f.NoLanding) return false;
                 var ground = _drifts.Count > 0 ? _drifts[0] : null;
                 if (ground != null && ground.Owner == IntPtr.Zero)
                 {
@@ -921,7 +946,7 @@ public sealed class SnowEngine
         }
         if (f.Y > Bottom)
         {
-            if (!ShowDrifts) return false;
+            if (!ShowDrifts || f.NoLanding) return false;
             if (f.Wet >= WetThreshold)
             {
                 Splash(f.X, Bottom, f.VX, f.Wet);
@@ -982,7 +1007,7 @@ public sealed class SnowEngine
 
     private SnowDrift? FindLanding(Flake f, double prevBottom, double newBottom)
     {
-        if (!ShowDrifts) return null;
+        if (!ShowDrifts || f.NoLanding) return null;
         SnowDrift? target = null;
         double highest = double.PositiveInfinity;
         foreach (var drift in _drifts)
@@ -1050,7 +1075,8 @@ public sealed class SnowEngine
         }
     }
 
-    private void Shed(SnowDrift drift, double volume, double inherit, double vx, double vy, int edgeBias)
+    private void Shed(SnowDrift drift, double volume, double inherit, double vx, double vy, int edgeBias,
+    bool noLanding = false)
     {
         if (volume <= 0.2) return;
         double total = drift.Volume;
@@ -1087,6 +1113,7 @@ public sealed class SnowEngine
             f.VX = vx * inherit * inheritScale + (_rand.NextDouble() - 0.5) * 160;
             double rawVY = vy * inherit * inheritScale + (_rand.NextDouble() - 0.5) * 110;
             f.VY = vy < -80 ? rawVY : Math.Max(0, rawVY);
+            f.NoLanding = noLanding;
             AddFlake(f);
         }
     }
@@ -1305,8 +1332,8 @@ public sealed class SnowEngine
 
     public void Clear()
     {
-        _flakes.Clear();
-        _recycleIndex = 0;
-        ResetDrifts();
+        // The tray button runs on the UI thread; let the render thread turn the
+        // banks into falling clumps instead of mutating the lists under it.
+        _clearRequested = true;
     }
 }

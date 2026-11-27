@@ -266,7 +266,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel>
                             <TextBlock Text="Install location" Style="{StaticResource OptionLabel}"/>
-                            <TextBlock x:Name="InstallPathText" Text="%LocalAppData%\Aerisflow"
+                            <TextBlock x:Name="InstallPathText" Text="%ProgramFiles%\Aerisflow"
                                        Foreground="{StaticResource ValueBrush}" FontSize="11"
                                        TextTrimming="CharacterEllipsis" Margin="0,3,8,0"/>
                         </StackPanel>
@@ -274,7 +274,7 @@
                             <TextBlock x:Name="StateText" Text="Not installed"
                                        Foreground="{StaticResource ValueBrush}" FontSize="11"
                                        HorizontalAlignment="Right"/>
-                            <TextBlock x:Name="StateHint" Text="Per-user install · no admin needed"
+                            <TextBlock x:Name="StateHint" Text="Admin rights · UIAccess overlay"
                                        Foreground="#66FFFFFF" FontSize="10" Margin="0,2,0,0"
                                        HorizontalAlignment="Right"/>
                         </StackPanel>

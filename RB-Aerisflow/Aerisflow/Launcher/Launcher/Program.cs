@@ -10,6 +10,8 @@ internal static class Program
     private const string ExeName = "Aerisflow.exe";
     private const string AppProcessName = "Aerisflow";
     private const string HealthFile = "healthy.ok";
+    private static string DataDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aerisflow");
 
     private static int Main(string[] args)
     {
@@ -49,7 +51,10 @@ internal static class Program
             {
                 FileName = exe,
                 WorkingDirectory = Path.GetDirectoryName(exe) ?? string.Empty,
-                UseShellExecute = false,
+                // UIAccess is granted through ShellExecute/AppInfo. CreateProcess
+                // from here fails with ERROR_ELEVATION_REQUIRED even for a
+                // correctly signed Program Files build.
+                UseShellExecute = true,
             };
             foreach (string arg in args) psi.ArgumentList.Add(arg);
             return Process.Start(psi);
@@ -168,7 +173,9 @@ internal static class Program
         var state = new Current();
         try
         {
-            string path = Path.Combine(root, "current.json");
+            // Binaries live under Program Files for UIAccess; the mutable
+            // version pointer stays in per-user data so no elevation is needed.
+            string path = Path.Combine(DataDir, "current.json");
             if (!File.Exists(path)) return state;
             using var document = JsonDocument.Parse(File.ReadAllText(path));
             if (document.RootElement.ValueKind != JsonValueKind.Object) return state;
@@ -205,7 +212,8 @@ internal static class Program
                 else writer.WriteString("previous", previous);
                 writer.WriteEndObject();
             }
-            string path = Path.Combine(root, "current.json");
+            Directory.CreateDirectory(DataDir);
+            string path = Path.Combine(DataDir, "current.json");
             string tmp = path + ".tmp";
             File.WriteAllBytes(tmp, buffer.ToArray());
             File.Move(tmp, path, true);

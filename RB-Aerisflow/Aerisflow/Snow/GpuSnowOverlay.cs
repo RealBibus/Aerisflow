@@ -167,12 +167,12 @@ public sealed class GpuSnowOverlay : IDisposable
             OverlayNative.QueryPerformanceFrequency(out long freq);
             OverlayNative.QueryPerformanceCounter(out long last);
             long lastGeometry = last;
-            long lastRaise = last;
             long lastFullscreen = last;
+            long lastPopup = last;
             long lastZOrder = last;
             double geometryInterval = freq;
-            double raiseInterval = freq * 0.2;
             double fullscreenInterval = freq * 0.2;
+            double popupInterval = freq * 0.2;
             double zOrderInterval = freq * 0.25;
 
             while (!_stop.IsSet)
@@ -182,20 +182,24 @@ public sealed class GpuSnowOverlay : IDisposable
                 double frameDt = (double)(now - last) / freq;
                 last = now;
 
+                // Shell flyouts re-assert their own z-order while opening, so
+                // the layer is re-raised every frame. Snow covers system menus
+                // the same way it covers every other window.
+                RaiseOverlay();
+
                 if (now - lastGeometry >= geometryInterval)
                 {
                     lastGeometry = now;
                     CheckGeometry();
                 }
-                if (now - lastRaise >= raiseInterval)
-                {
-                    lastRaise = now;
-                    RaiseOverlay();
-                }
                 if (now - lastFullscreen >= fullscreenInterval)
                 {
                     lastFullscreen = now;
                     _engine.IsFullscreenAppActive = _fullscreen.Check(_hwnd);
+                }
+                if (now - lastPopup >= popupInterval)
+                {
+                    lastPopup = now;
                     _popups.Check(_hwnd);
                     _engine.IsSystemPopupActive = _popups.IsOpen;
                 }
@@ -337,8 +341,8 @@ public sealed class GpuSnowOverlay : IDisposable
     {
         if (_hwnd == IntPtr.Zero) return;
 
-        // Snow must stay visible over the taskbar, menus and flyouts. Anything
-        // that lowers the layer here used to leave it behind a closed/stale popup.
+        // Snow must stay visible over the taskbar, Start, system menus and
+        // ordinary topmost windows, so this topmost position never changes.
         if (!NativeMethods.IsWindowVisible(_hwnd))
         NativeMethods.ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
 
@@ -592,6 +596,7 @@ public sealed class GpuSnowOverlay : IDisposable
         }
 
         context.Transform = Matrix3x2.CreateScale((float)_pixelsPerDip);
+
         DrawMist(context, opacity);
 
         bankBrush.Opacity = (float)(0.96 * opacity);

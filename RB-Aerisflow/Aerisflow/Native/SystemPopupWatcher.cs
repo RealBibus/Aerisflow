@@ -6,10 +6,13 @@ using System.Text;
 namespace Aerisflow.Native;
 
 /// <summary>
-/// Detects system menus and flyouts (Start, Win+X, tray overflow, quick settings,
-/// notification center, native context menus) so the snow layer can step aside
-/// instead of covering them with flakes and window ledges.
-/// A short hold time after the popup closes avoids flicker between frames.
+/// Detects system menus and flyouts (Start, Win+X, taskbar context menu, tray
+/// overflow, quick settings, notification center) so lightning can avoid shaking
+/// a covered window. These surfaces are deliberately excluded from drift landing:
+/// their reported rectangles contain transparent margins and a bank there would
+/// look suspended over the interface. Win+X and taskbar context menus are still
+/// detected here only to suppress lightning and drift landing; snow itself is
+/// drawn over them like over every other window.
 /// </summary>
 public sealed class SystemPopupWatcher
 {
@@ -18,6 +21,7 @@ public sealed class SystemPopupWatcher
     {
         "#32768",
         "Xaml_WindowedPopupClass",
+        "Microsoft.UI.Content.PopupWindowSiteBridge",
         "PopupHost",
         "NotifyIconOverflowWindow",
     };
@@ -57,7 +61,7 @@ public sealed class SystemPopupWatcher
     /// <summary>True while a system popup is open (including a brief grace period).</summary>
     public bool IsOpen => Environment.TickCount64 < _hiddenUntil;
 
-    /// <summary>Bottom-most open popup, so the overlay can sit just behind all of them.</summary>
+    /// <summary>Lowest matching popup currently open, kept for diagnostics and lightning suppression.</summary>
     public IntPtr ActivePopup => IsOpen ? _popup : IntPtr.Zero;
 
     public SystemPopupWatcher()
@@ -85,9 +89,6 @@ public sealed class SystemPopupWatcher
         NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == 0) return true;
 
-        long exStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-        bool topmost = (exStyle & NativeMethods.WS_EX_TOPMOST) != 0;
-
         // Our own tray flyout must cover snow too, but without hiding the layer.
         // A hidden message-only host has IsWindowVisible == false and is skipped.
         if (pid == NativeMethods.GetCurrentProcessId())
@@ -100,16 +101,14 @@ public sealed class SystemPopupWatcher
         string className = ClassName(hwnd);
         if (NotPopups.Contains(className)) return true;
 
-        // Menu classes are unambiguous. Shell hosts only count while topmost,
-        // otherwise a permanently visible composition window would push the
-        // overlay behind all windows for the whole session.
+        string processName = ProcessName(pid);
         bool popup = MenuClasses.Contains(className)
-                  || (topmost && (ShellPopupClasses.Contains(className)
-                                  || PopupProcesses.Contains(ProcessName(pid))));
+                  || ShellPopupClasses.Contains(className)
+                  || PopupProcesses.Contains(processName);
         if (!popup) return true;
 
-        // EnumWindows walks top-to-bottom: keep the last match so the overlay is
-        // lowered behind every open menu, not just the topmost one.
+        // EnumWindows walks top-to-bottom: keep the last match for diagnostics.
+        // Menus are not special-cased for rendering; they only suppress lightning.
         _found = true;
         _popup = hwnd;
         return true;

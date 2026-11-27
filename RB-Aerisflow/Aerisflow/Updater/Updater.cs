@@ -24,13 +24,23 @@ public static class UpdateConfig
     "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArJVKkF0ORm77x3LQiseMrzTEyuVQygh4N9f0O84uqm2YuYgSyHdoaifZqFKu9xHNZB2K83mz2YrCF/KOJZUdCwrkhakT1zuK+iSUBVIJGkHXkLbNj7ksJg0HSJ3o/6hd17rX6dK90cTGlPx0FRxKGbNuJ/wBDnN5ooWA8fxANv32rkrOLEc4/O7Y/13XK1py6SEuxN9CrRd47gSyFXQelKcgnBi58q/9HhsQCqRZdnYqrUhlEr4Dmm8pTBKgac6c7zioPp1wle7hFL5pIDcQBgCEo7IWaq/Q3YOSSP1k+zRneeTtp/RrQUpzTNt0XisrOIF2mqGEhdkWdbgQMoOL5BFlnItWZ0WyhxkAnn2uVh8tfreYRgS1TmmNyk/MsUnMMUqxN4DZ88V6XYofbnSwe6/P2u1YsbFMbeAWpny/T9uO+5tfCrjAjoZhF9H7a2yfzDMcbWeuWxilJsjLBvtRNmS+PDUpREBR4UFw+wlxdyBFCCJUa+2HIoXl50AMpoBlAgMBAAE=";
     public const string AppExeName = "Aerisflow.exe";
 
+    // Program Files is required for UIAccess, so everything the app writes must
+    // live in the per-user data folder instead of next to the binaries.
+    public static string DataDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aerisflow");
+    public static string CurrentPath => Path.Combine(DataDir, "current.json");
+    public static string StageRoot => Path.Combine(DataDir, "updates");
+    public static string UpdateRequestPath => Path.Combine(DataDir, "apply-update.json");
+
     public static string RootDir
     {
         get
         {
             string baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
             string parent = Directory.GetParent(baseDir)?.FullName ?? baseDir;
-            return File.Exists(Path.Combine(parent, "current.json")) ? parent : baseDir;
+            if (File.Exists(Path.Combine(parent, "Launcher.exe"))) return parent;
+            if (Directory.GetDirectories(parent, "app-*").Length > 0) return parent;
+            return baseDir;
         }
     }
 }
@@ -65,6 +75,8 @@ public sealed class UpdateInfo
     public UpdateManifest Manifest { get; init; } = new();
     public IReadOnlyDictionary<string, string> AssetUrls { get; init; } = new Dictionary<string, string>();
     public string ReleaseUrl { get; init; } = "";
+    public byte[] ManifestBytes { get; init; } = Array.Empty<byte>();
+    public byte[] SignatureBytes { get; init; } = Array.Empty<byte>();
 }
 
 public static class UpdateCrypto
@@ -112,7 +124,7 @@ public sealed class UpdateService
 
     public string DeviceId()
     {
-        string p = Path.Combine(Root, "device.json");
+        string p = Path.Combine(UpdateConfig.DataDir, "device.json");
         try
         {
             if (File.Exists(p))
@@ -121,6 +133,7 @@ public sealed class UpdateService
                 if (!string.IsNullOrWhiteSpace(id)) return id;
             }
             string fresh = Guid.NewGuid().ToString("N");
+            Directory.CreateDirectory(UpdateConfig.DataDir);
             File.WriteAllText(p, JsonSerializer.Serialize(new DeviceDoc { id = fresh }));
             return fresh;
         }
@@ -134,7 +147,7 @@ public sealed class UpdateService
 
     public CurrentState? ReadCurrent()
     {
-        string p = Path.Combine(Root, "current.json");
+        string p = UpdateConfig.CurrentPath;
         if (!File.Exists(p)) return null;
         try { return JsonSerializer.Deserialize<CurrentState>(File.ReadAllText(p)); }
         catch { return null; }
@@ -142,7 +155,8 @@ public sealed class UpdateService
 
     public void WriteCurrent(CurrentState s)
     {
-        string p = Path.Combine(Root, "current.json");
+        Directory.CreateDirectory(UpdateConfig.DataDir);
+        string p = UpdateConfig.CurrentPath;
         string tmp = p + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(s));
         File.Move(tmp, p, true);
@@ -184,6 +198,8 @@ public sealed class UpdateService
             Manifest = manifest,
             AssetUrls = assets,
             ReleaseUrl = release.html_url,
+            ManifestBytes = mBytes,
+            SignatureBytes = sBytes,
         };
     }
 
@@ -259,15 +275,20 @@ public sealed class UpdateService
 
     public async Task<string> StageAsync(UpdateInfo info, IProgress<double>? progress = null)
     {
-        string target = Path.Combine(Root, "app-" + info.Manifest.Version);
+        Directory.CreateDirectory(UpdateConfig.StageRoot);
+        string target = Path.Combine(UpdateConfig.StageRoot, "app-" + info.Manifest.Version);
         string marker = Path.Combine(target, "staged.ok");
-        if (File.Exists(marker) && File.Exists(Path.Combine(target, info.Manifest.Entry))) return target;
+        if (File.Exists(marker) && File.Exists(Path.Combine(target, info.Manifest.Entry))
+            && File.Exists(Path.Combine(target, "manifest.json"))
+            && File.Exists(Path.Combine(target, "manifest.sig"))) return target;
 
         if (Directory.Exists(target))
         {
             try { Directory.Delete(target, true); } catch { }
         }
         Directory.CreateDirectory(target);
+        if (info.ManifestBytes.Length > 0) File.WriteAllBytes(Path.Combine(target, "manifest.json"), info.ManifestBytes);
+        if (info.SignatureBytes.Length > 0) File.WriteAllBytes(Path.Combine(target, "manifest.sig"), info.SignatureBytes);
 
         string source = CurrentAppDir;
         int done = 0;
@@ -310,11 +331,32 @@ public sealed class UpdateService
 
     public void ApplyStaged(string stagedDir)
     {
+        string name = Path.GetFileName(stagedDir.TrimEnd(Path.DirectorySeparatorChar));
+        if (!name.StartsWith("app-", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("not a staged version: " + stagedDir);
+
+        // Staging happens in per-user storage; the running copy is moved into
+        // the Program Files tree that UIAccess trusts. The installer grants the
+        // current user write access to that folder for exactly this purpose.
+        string target = Path.Combine(Root, name);
+        Directory.CreateDirectory(target);
+        foreach (string file in Directory.GetFiles(stagedDir, "*", SearchOption.AllDirectories))
+        {
+            string relative = Path.GetRelativePath(stagedDir, file);
+            if (relative is "staged.ok" or "manifest.json" or "manifest.sig") continue;
+            string dst = Path.Combine(target, relative);
+            string? parent = Path.GetDirectoryName(dst);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, dst, true);
+        }
+        if (!File.Exists(Path.Combine(target, UpdateConfig.AppExeName)))
+        throw new InvalidOperationException("entry missing after apply: " + UpdateConfig.AppExeName);
+
         var cur = ReadCurrent();
         WriteCurrent(new CurrentState
         {
-            Version = Path.GetFileName(stagedDir).Replace("app-", ""),
-            Dir = Path.GetFileName(stagedDir),
+            Version = name.Substring(4),
+            Dir = name,
             Previous = cur?.Dir,
         });
     }
@@ -354,7 +396,8 @@ public static class UpdateManager
     private static System.Windows.Threading.DispatcherTimer? _timer;
     private static bool _initialCheckQueued;
 
-    public static bool UpdatesEnabled => File.Exists(Path.Combine(UpdateConfig.RootDir, "current.json"));
+    public static bool UpdatesEnabled =>
+        File.Exists(UpdateConfig.CurrentPath) && File.Exists(Path.Combine(UpdateConfig.RootDir, "Launcher.exe"));
 
     public static void Attach(Application app)
     {
@@ -495,12 +538,13 @@ public static class UpdateManager
     {
         try
         {
+            if (!Directory.Exists(UpdateConfig.StageRoot)) return;
             var cur = Service.ReadCurrent();
             if (cur == null || string.IsNullOrWhiteSpace(cur.Dir)) return;
 
             string? best = null;
             string bestVersion = cur.Version;
-            foreach (string dir in Directory.GetDirectories(UpdateConfig.RootDir, "app-*"))
+            foreach (string dir in Directory.GetDirectories(UpdateConfig.StageRoot, "app-*"))
             {
                 if (!File.Exists(Path.Combine(dir, "staged.ok"))) continue;
                 string version = Path.GetFileName(dir).Replace("app-", "");
@@ -523,19 +567,30 @@ public static class UpdateManager
 
             string? keepStaged = null;
             string keepVersion = cur.Version;
-            foreach (string dir in Directory.GetDirectories(UpdateConfig.RootDir, "app-*"))
+            if (Directory.Exists(UpdateConfig.StageRoot))
             {
-                if (!File.Exists(Path.Combine(dir, "staged.ok"))) continue;
-                string version = Path.GetFileName(dir).Replace("app-", "");
-                if (UpdateService.CompareVersion(version, keepVersion) <= 0) continue;
-                keepStaged = Path.GetFileName(dir);
-                keepVersion = version;
+                foreach (string dir in Directory.GetDirectories(UpdateConfig.StageRoot, "app-*"))
+                {
+                    if (!File.Exists(Path.Combine(dir, "staged.ok"))) continue;
+                    string version = Path.GetFileName(dir).Replace("app-", "");
+                    if (UpdateService.CompareVersion(version, keepVersion) <= 0) continue;
+                    keepStaged = Path.GetFileName(dir);
+                    keepVersion = version;
+                }
             }
 
             foreach (string dir in Directory.GetDirectories(UpdateConfig.RootDir, "app-*"))
             {
                 string name = Path.GetFileName(dir);
                 if (name == cur.Dir || name == cur.Previous || name == keepStaged) continue;
+                try { Directory.Delete(dir, true); } catch { }
+            }
+
+            if (!Directory.Exists(UpdateConfig.StageRoot)) return;
+            foreach (string dir in Directory.GetDirectories(UpdateConfig.StageRoot, "app-*"))
+            {
+                string name = Path.GetFileName(dir);
+                if (name == keepStaged) continue;
                 try { Directory.Delete(dir, true); } catch { }
             }
         }
@@ -590,7 +645,7 @@ public static class UpdateManager
     {
         string root = UpdateConfig.RootDir;
         string launcher = Path.Combine(root, "Launcher.exe");
-        if (File.Exists(launcher) && File.Exists(Path.Combine(root, "current.json"))) return launcher;
+        if (File.Exists(launcher) && File.Exists(UpdateConfig.CurrentPath)) return launcher;
 
         string? process = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(process) && File.Exists(process)) return process;

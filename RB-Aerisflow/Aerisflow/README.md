@@ -12,15 +12,15 @@ windows and slip off when you drag them.
   near, powder, lump) drive the size, fall speed, brightness and sway, and particles are plain structs,
   so the simulation runs without allocating as snow spawns.
 - **Settles** — each flake starts a little heap where it lands, and the heaps build into procedural
-  drifts at the bottom of the screen, on the taskbar, on shell windows and on top of open windows,
+  drifts at the bottom of the screen, on shell panels and on top of open windows,
   slumping to a natural slope as they grow and spilling over an edge once a column can't hold its angle.
 - **Sticks** — snow is glued to the surface it lies on. Drag a window and the bank rides it rigidly with
   no lag and no accidental shedding, exactly as if it were frozen to the glass.
 - **Shakes** — a real shake or a hard yank breaks the grip: whole columns slide off the ends, crumble
   into lumps and fall. Jerk a window upward and its snow lifts, flies up with it and comes back down;
   jerk hard enough and it tears off entirely.
-- **Drops** — close or minimize a window and its bank lets go at once, falling in clumps that burst into
-  powder where they land, so a closed window's snow lands on the next surface below.
+- **Drops** — close, minimize or fully cover a window and its bank lets go at once, falling in clumps that
+  burst into powder where they land, so the snow lands on the next surface below instead of vanishing.
 - **Parts** — sweep the cursor through a drift and it digs a hollow and throws up powder; falling flakes
   scatter out of the way gently instead of flying.
 - **Hides** — a bank is only drawn where its window's top edge is actually visible, never across a window
@@ -34,14 +34,15 @@ windows and slip off when you drag them.
   grow floating banks. Always-on-top HUDs are covered by snow rather than cutting a gap in the ledge.
 - **Leaves** — two extra modes: ordinary leaves and sakura petals. They tumble and flutter with their own
   physics, settle on the surfaces below and fade away gradually instead of building a bank.
-- **Drift limit** — one slider in the tray menu caps the height of every bank, on windows and on the taskbar.
-- **Menus** — the overlay is always topmost, so snow stays visible over ordinary windows, the taskbar, system
-  menus and flyouts (Start, Win+X, quick settings, notification center, tray overflow). Opening a menu no
-  longer makes the layer vanish or drops it behind other windows.
+- **Drift limit** — one slider in the tray menu caps the height of every bank, on windows and on shell panels.
+- **Menus** — the overlay stays topmost and is re-raised every frame, so snow stays visible over ordinary
+  windows and shell flyouts. The signed installer build additionally requests UIAccess, which puts the
+  layer in the Start panel's z-band so snow is drawn over the menu opened with Win, Win+X, quick settings,
+  notification center and tray overflow instead of behind it.
 - **Frost** — a procedural rim of fern-like crystals slowly grows along the screen edges. It can be turned
   off separately from the snow.
 - **Fullscreen Off** — when the fullscreen option is off, only falling flakes are drawn: no window ledges
-  and no taskbar bank. Maximized windows with an auto-hidden taskbar are no longer mistaken for a game.
+  and no shell-panel bank. Maximized windows with an auto-hidden taskbar are no longer mistaken for a game.
 - **Warm cursor** — a configurable global hotkey toggles a warm halo around the pointer that melts both
   falling flakes and settled banks nearby.
 - **Melt timer** — with melting enabled, choose 30/60/120/600 seconds or Off, which melts only overfull
@@ -52,17 +53,27 @@ windows and slip off when you drag them.
 The primary renderer is a native, click-through overlay: a borderless window with
 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP`, filled by a DirectComposition visual
 drawn with Direct2D on a D3D11 device. No WPF visual tree sits under the snow, so flakes and drifts
-composite straight through the GPU over every window, the taskbar included, and the overlay is re-raised
-periodically so later topmost windows can't cover it. The overlay passes hit-testing through to the
-desktop, so apps and the taskbar stay clickable.
+composite straight through the GPU over ordinary windows, and the overlay is re-raised every frame so
+ordinary topmost windows cannot bury it. The overlay passes hit-testing through to the desktop, so apps
+and shell surfaces stay clickable.
 
-## Snow on the taskbar
+## Snow on the Start menu
 
-Snow settles on the real taskbar window and on other visible shell surfaces (Start/search popups,
-notification area flyouts and secondary taskbars). The taskbar surface replaces the invisible work-area
-floor, so there is only one bank at the bottom of the working area. When the taskbar is hidden, snow falls
-to the DWM work-area edge instead; the monitor geometry is re-checked every second, so a moved, re-docked or
-auto-hiding taskbar (top, bottom, left or right) moves the snow floor accordingly.
+The panel opened with the Windows key is covered by falling snow even though Windows 11 hosts it in
+`SearchHost.exe` instead of `StartMenuExperienceHost.exe`. The taskbar, Start and other shell flyouts
+(search, notification center, quick settings, tray overflow) are **not** landing surfaces: their reported
+DWM rectangles include transparent glass and shadow margins, so a bank placed there looks suspended over
+the interface. Flakes still pass visually over them, while drifts only collect on ordinary window ledges
+and the work-area floor.
+
+Windows puts Start in a stronger z-band than a normal `HWND_TOPMOST` window. The installer build uses a
+signed `uiAccess="true"` manifest and installs into `Program Files` so the snow layer joins that band and
+is actually drawn over the panel. Local debug and unsigned builds still show snow over ordinary windows,
+but Windows will draw Start above them.
+
+Win+X and the taskbar right-click menu are not an exception: snow is drawn over them like over any
+other window. They are still detected to suppress lightning and to avoid a suspended drift bank on
+their transparent margins, but the overlay itself stays topmost and is never lowered, hidden or masked.
 
 ## Tray menu
 
@@ -92,23 +103,28 @@ dotnet run
 
 ## Installer
 
-`AerisflowSetup.exe` is a custom WPF installer with the same dark acrylic card as the tray flyout. It
-installs for the current user into `%LocalAppData%\Aerisflow` (no administrator rights), preserves
-`settings.json` on reinstall, creates Start menu and desktop shortcuts, registers the app in Windows
-Settings > Apps, and can enable Start with Windows.
+`AerisflowSetup.exe` is a custom WPF installer with the same dark acrylic card as the tray flyout. It must
+run as administrator and installs the binaries into `%ProgramFiles%\Aerisflow` — the trusted location
+Windows requires for UIAccess over the Start menu. Settings, device id, and the version pointer stay in
+`%LocalAppData%\Aerisflow` and are migrated automatically from the old per-user layout. The installer
+creates Start menu and desktop shortcuts, registers the app in Windows Settings > Apps, and can enable
+Start with Windows.
 
 Build it with:
 
 ```
-powershell -ExecutionPolicy Bypass -File build-installer.ps1
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -CodeSignPfx cert.pfx -CodeSignPassword ***
 ```
 
 The result is `build\dist\AerisflowSetup.exe`. Add `-FrameworkDependent` for a much smaller installer
-that requires the .NET 10 desktop runtime.
+that requires the .NET 10 desktop runtime. A code-signing certificate whose chain reaches Trusted Root is
+required for UIAccess; without `-CodeSignPfx` or `-CodeSignThumbprint` the build still works, but the
+released app cannot draw over Start. The installer grants the current user write access only to its own
+`Program Files\Aerisflow` folder so the app can apply signed updates without a UAC prompt.
 
 Start with Windows is written to the per-user `Run` key and resolves the real executable path (the
-stable `Launcher.exe` when an update root is present, otherwise the current app exe). Stale
-`StartupApproved` records are cleared too, so an entry disabled by Task Manager starts working again
+stable `Launcher.exe` in Program Files when an update root is present, otherwise the current app exe).
+Stale `StartupApproved` records are cleared too, so an entry disabled by Task Manager starts working again
 when the switch is turned on.
 
 ## Automatic updates
@@ -121,10 +137,11 @@ The app reads releases from `RealBibus/Aerisflow` on GitHub. Every installed bui
    manifests are ignored.
 3. Every listed file is verified against its SHA-256. Files that did not change are copied from the
    current version, changed files are downloaded.
-4. The complete version is staged into `app-<version>` without touching the running app.
-5. On sign-out, shutdown or a normal exit the staged version is written to `current.json`. The next
-   launch uses it through `Launcher.exe`. A staged version is also adopted at startup if the previous
-   shutdown was abrupt.
+4. The complete version is staged into `%LocalAppData%\Aerisflow\updates\app-<version>` without touching
+   the running app.
+5. On sign-out, shutdown or a normal exit the staged files are copied into the matching `app-<version>`
+   folder in Program Files, then `current.json` in LocalAppData is switched. The next launch uses it
+   through `Launcher.exe`. A staged version is also adopted at startup if the previous shutdown was abrupt.
 
 There is no modal prompt: the download happens quietly in the background, the tray flyout shows an
 "installs on shutdown" status and Windows shows a system notification when the download is ready.
@@ -148,6 +165,9 @@ Create a GitHub release tagged `v<version>` in `RealBibus/Aerisflow`, mark it as
 pre-release) release, and upload every file from that folder. The update signing key stays private in
 `Aerisflow\Keys\private.pem`; only `public.txt` (already compiled into the app) may be published.
 
-> The setup and the app are not Authenticode-signed yet (no code-signing certificate is installed on
-> this machine). Windows SmartScreen may show an "unknown publisher" warning on first run. The update
-> manifest itself is always cryptographically signed, so update payloads cannot be swapped silently.
+> `build-installer.ps1` signs the app, launcher and setup with Authenticode when a code-signing
+> certificate is supplied (`-CodeSignPfx` or `-CodeSignThumbprint`). UIAccess also requires that
+> certificate chain to be trusted by Windows and the executable to stay under Program Files. Without it,
+> Windows SmartScreen shows an "unknown publisher" warning and Start is drawn above the snow. The update
+> manifest itself is always signed with the repository RSA key, so update payloads cannot be swapped
+> silently.

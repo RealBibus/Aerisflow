@@ -5,6 +5,10 @@ param(
     [ValidateSet("stable", "beta")][string]$Channel = "stable",
     [ValidateRange(1, 100)][int]$Rollout = 100,
     [bool]$TrimLauncher = $true,
+    [string]$CodeSignPfx = "",
+    [string]$CodeSignPassword = "",
+    [string]$CodeSignThumbprint = "",
+    [string]$TimestampServer = "",
     [switch]$Publish
 )
 
@@ -34,6 +38,44 @@ if (-not (Test-Path $installerProject)) { throw "installer csproj not found: $in
 if (-not (Test-Path $signProject)) { throw "sign tool not found: $signProject" }
 if (-not (Test-Path $privateKey)) { throw "Update signing key not found: $privateKey" }
 
+function Resolve-CodeSignCertificate {
+    param([string]$Pfx, [string]$Password, [string]$Thumbprint)
+
+    if (-not [string]::IsNullOrWhiteSpace($Pfx)) {
+        if (-not (Test-Path $Pfx)) { throw "Code-signing PFX not found: $Pfx" }
+        $secure = ConvertTo-SecureString $Password -AsPlainText -Force
+        return [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Pfx, $secure)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Thumbprint)) {
+        $needle = $Thumbprint -replace '\s', ''
+        $cert = Get-ChildItem Cert:\CurrentUser\My, Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+        Where-Object { $_.Thumbprint -ieq $needle } | Select-Object -First 1
+        if (-not $cert) { throw "Code-signing certificate not found: $Thumbprint" }
+        return $cert
+    }
+    return $null
+}
+
+function Sign-AuthenticodeFile {
+    param([string]$Path, [object]$Certificate, [string]$Timestamp)
+
+    if ($null -eq $Certificate -or -not (Test-Path $Path)) { return }
+    $signArgs = @{
+        FilePath      = $Path
+        Certificate   = $Certificate
+        HashAlgorithm = "SHA256"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Timestamp)) { $signArgs.TimestampServer = $Timestamp }
+
+    $result = Set-AuthenticodeSignature @signArgs -ErrorAction Stop
+    if ($result.Status -ne "Valid") {
+        throw "Authenticode signing failed for $Path : $($result.Status) - $($result.StatusMessage)"
+    }
+    Write-Host ("  signed {0} ({1})" -f (Split-Path $Path -Leaf), $result.SignerCertificate.Subject)
+}
+
+$codeSignCert = Resolve-CodeSignCertificate $CodeSignPfx $CodeSignPassword $CodeSignThumbprint
+
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = (& dotnet msbuild $appProject -getProperty:Version -nologo | Select-Object -Last 1)
     if ($LASTEXITCODE -ne 0) { throw "Could not read <Version> from $appProject." }
@@ -58,6 +100,12 @@ Write-Host "  rollout       : $Rollout%"
 Write-Host "  runtime       : win-x64 ($(if ($FrameworkDependent) { 'framework-dependent' } else { 'self-contained' }))"
 Write-Host "  launcher trim : $trimLauncher"
 Write-Host "  changelog     : GitHub release body"
+if ($null -eq $codeSignCert) {
+    Write-Host "  code signing  : OFF (UIAccess will not be granted without a trusted signature)" -ForegroundColor Yellow
+}
+else {
+    Write-Host "  code signing  : $($codeSignCert.Subject)"
+}
 
 Remove-Item $build -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
@@ -76,7 +124,8 @@ $commonArgs = @(
     "-p:SatelliteResourceLanguages=en",
     "-p:Version=$Version",
     "-p:FileVersion=$Version",
-    "-p:InformationalVersion=$Version"
+    "-p:InformationalVersion=$Version",
+    "-p:EnableUiAccess=true"
 )
 
 $appOutput = Join-Path $payload $appFolder
@@ -94,6 +143,11 @@ foreach ($stray in @("healthy.ok", "staged.ok", "settings.json", "device.json", 
 }
 Get-ChildItem $appOutput -Recurse -File -Filter "*.pdb" | Remove-Item -Force -ErrorAction SilentlyContinue
 
+# UIAccess is granted only to a signed executable in a trusted folder. The
+# manifest is embedded by -p:EnableUiAccess=true above; signing comes last so
+# later file copies do not invalidate the signature.
+Sign-AuthenticodeFile (Join-Path $appOutput "Aerisflow.exe") $codeSignCert $TimestampServer
+
 Write-Host "`n[2/6] Publishing launcher -> $payload" -ForegroundColor Yellow
 $launcherArgs = $commonArgs
 if ($trimLauncher) {
@@ -108,6 +162,7 @@ if ($LASTEXITCODE -ne 0) { throw "Launcher publish failed." }
 if (-not (Test-Path (Join-Path $payload "Launcher.exe"))) {
     throw "Launcher.exe missing after publish. Check $launcherProject."
 }
+Sign-AuthenticodeFile (Join-Path $payload "Launcher.exe") $codeSignCert $TimestampServer
 
 $currentJson = [ordered]@{
     version  = $Version
@@ -131,12 +186,14 @@ $installerExe = Join-Path $dist "Aerisflow.Installer.exe"
 if (-not (Test-Path $installerExe)) { throw "Aerisflow.Installer.exe missing in $dist" }
 $setup = Join-Path $dist "AerisflowSetup.exe"
 Copy-Item $installerExe $setup -Force
+Sign-AuthenticodeFile $setup $codeSignCert $TimestampServer
 
 $readme = @"
 Aerisflow Setup $Version
 
-Run AerisflowSetup.exe to install Aerisflow for the current Windows user.
-No administrator rights are required.
+Run AerisflowSetup.exe as an administrator. Aerisflow is installed into
+%ProgramFiles%\Aerisflow so the signed build can use UIAccess and draw snow
+over the Start panel. Settings and update state stay in %LocalAppData%\Aerisflow.
 
 The setup creates Start menu and desktop shortcuts, registers the app in
 Windows Settings > Apps and can enable "Start with Windows".

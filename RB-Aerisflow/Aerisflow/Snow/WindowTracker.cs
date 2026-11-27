@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Text;
 using Aerisflow.Native;
 
@@ -44,8 +45,10 @@ public sealed class WindowTracker
         "Shell_SecondaryTrayWnd",
     };
 
-    // Shell surfaces are useful landing spots now, but only the real UI windows.
-    // Desktop, tooltips, thumbnails and input helpers stay in IgnoredClasses.
+    // Taskbar, Start and shell flyouts are drawn over by the UIAccess overlay,
+    // but they must never be landing surfaces: their DWM rectangles include
+    // transparent margins, so a bank on the rectangle appears to float over the
+    // UI. They are detected by SystemPopupWatcher instead.
     private static readonly HashSet<string> SystemSurfaceClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "Shell_TrayWnd",
@@ -60,6 +63,17 @@ public sealed class WindowTracker
         "Windows.UI.Composition.DesktopWindowContentBridge",
         "Windows.Internal.Shell.TabProxyWindow",
     };
+
+    // On Windows 11 the Win-key panel belongs to SearchHost rather than
+    // StartMenuExperienceHost. Exclude these hosts by process as well: their
+    // class names change between builds, and none of them is a real ledge.
+    private static readonly HashSet<string> PopupProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "startmenuexperiencehost", "searchhost", "searchexperiencehost", "searchapp",
+        "searchui", "shellexperiencehost", "sihost", "shelltabproxy",
+    };
+
+    private static readonly Dictionary<uint, string> _processNames = new Dictionary<uint, string>();
 
     private readonly IntPtr _overlayHwnd;
     private readonly int _monitorLeft;
@@ -168,13 +182,17 @@ public sealed class WindowTracker
         }
 
         var exStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-        if ((exStyle & NativeMethods.WS_EX_TRANSPARENT) != 0)
-        {
-            return null;
-        }
-
         var className = ClassName(hwnd);
-        if (IgnoredClasses.Contains(className) && !SystemSurfaceClasses.Contains(className)) return null;
+        string processName = ProcessNameOf(pid);
+
+        // Snow still falls over these shell surfaces, but they are not ledges.
+        // Their reported bounds include invisible glass/shadow margins, and a
+        // bank placed there looks like it is floating over the interface.
+        if (SystemSurfaceClasses.Contains(className) || PopupProcesses.Contains(processName)) return null;
+
+        if ((exStyle & NativeMethods.WS_EX_TRANSPARENT) != 0) return null;
+
+        if (IgnoredClasses.Contains(className)) return null;
 
         if (!NativeMethods.GetWindowRect(hwnd, out var plain)) return null;
         if (plain.Right - plain.Left < 2 || plain.Bottom - plain.Top < 2) return null;
@@ -185,6 +203,25 @@ public sealed class WindowTracker
             ClassName = className,
             Topmost = (exStyle & NativeMethods.WS_EX_TOPMOST) != 0,
         };
+    }
+
+    private static string ProcessNameOf(uint pid)
+    {
+        if (pid == 0) return string.Empty;
+        if (_processNames.TryGetValue(pid, out string? cached)) return cached;
+        string name;
+        try
+        {
+            using var process = Process.GetProcessById((int)pid);
+            name = process.ProcessName;
+        }
+        catch
+        {
+            name = string.Empty;
+        }
+        if (_processNames.Count > 256) _processNames.Clear();
+        _processNames[pid] = name;
+        return name;
     }
 
     private static string ClassName(IntPtr hwnd)

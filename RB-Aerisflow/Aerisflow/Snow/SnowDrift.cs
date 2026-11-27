@@ -51,6 +51,7 @@ public sealed class SnowDrift
     public IntPtr Owner { get; }
     public string ClassName { get; }
     public double Born;
+    public double CoveredFor;
 
     public double Left  { get; private set; }
     public double Top   { get; private set; }

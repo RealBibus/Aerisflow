@@ -4,6 +4,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -40,8 +42,14 @@ public sealed class InstallEngine
     public string InstallDir { get; private set; } = DefaultInstallDir;
     public string PayloadVersion { get; }
 
-    public static string DefaultInstallDir => Path.Combine(
+    // UIAccess only trusts signed binaries in an admin-writable location, so
+    // the app itself lives in Program Files. Mutable state stays in LocalAppData
+    // and is migrated from the old per-user install when upgrading.
+    public static string DataDir => Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aerisflow");
+
+    public static string DefaultInstallDir => Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Aerisflow");
 
     public InstallEngine()
     {
@@ -55,9 +63,11 @@ public sealed class InstallEngine
         {
             try
             {
-                return File.Exists(Path.Combine(InstallDir, "current.json"))
+                return File.Exists(Path.Combine(DataDir, "current.json"))
+                || File.Exists(Path.Combine(InstallDir, "current.json"))
                 || File.Exists(Path.Combine(InstallDir, "Aerisflow.exe"))
-                || (Directory.Exists(InstallDir) && Directory.GetDirectories(InstallDir, "app-*").Length > 0);
+                || (Directory.Exists(InstallDir) && Directory.GetDirectories(InstallDir, "app-*").Length > 0)
+                || (Directory.Exists(DataDir) && Directory.GetDirectories(DataDir, "app-*").Length > 0);
             }
             catch
             {
@@ -74,6 +84,12 @@ public sealed class InstallEngine
             {
                 var current = ReadCurrent();
                 if (!string.IsNullOrWhiteSpace(current?.Version)) return current.Version;
+                string payloadCurrent = Path.Combine(InstallDir, "current.json");
+                if (File.Exists(payloadCurrent))
+                {
+                    var payload = ReadCurrentFrom(payloadCurrent);
+                    if (!string.IsNullOrWhiteSpace(payload?.Version)) return payload.Version;
+                }
                 using var key = Registry.CurrentUser.OpenSubKey(AppKeyPath);
                 return key?.GetValue("Version") as string ?? "";
             }
@@ -90,10 +106,30 @@ public sealed class InstallEngine
         {
             using var key = Registry.CurrentUser.OpenSubKey(AppKeyPath);
             string? saved = key?.GetValue("InstallDir") as string;
-            if (!string.IsNullOrWhiteSpace(saved) && Directory.Exists(saved)) return saved;
+            if (!string.IsNullOrWhiteSpace(saved) && Directory.Exists(saved) && IsSecureInstallDir(saved)) return saved;
         }
         catch { }
         return DefaultInstallDir;
+    }
+
+    private static bool IsSecureInstallDir(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var root in new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            })
+            {
+                if (string.IsNullOrWhiteSpace(root)) continue;
+                string prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static string ResolvePayloadVersion()
@@ -187,6 +223,8 @@ public sealed class InstallEngine
             Report(progress, 0.06, "Clearing the previous version…");
             ClearInstallDir();
             Directory.CreateDirectory(InstallDir);
+            Directory.CreateDirectory(DataDir);
+            GrantCurrentUserWrite(InstallDir);
 
             Report(progress, 0.10, "Installing files…");
             if (!ExtractPayload(progress))
@@ -320,11 +358,12 @@ public sealed class InstallEngine
         }
     }
 
-    private CurrentState? ReadCurrent()
+    private CurrentState? ReadCurrent() => ReadCurrentFrom(Path.Combine(DataDir, "current.json"));
+
+    private static CurrentState? ReadCurrentFrom(string path)
     {
         try
         {
-            string path = Path.Combine(InstallDir, "current.json");
             if (!File.Exists(path)) return null;
             return JsonSerializer.Deserialize<CurrentState>(File.ReadAllText(path));
         }
@@ -332,6 +371,19 @@ public sealed class InstallEngine
         {
             return null;
         }
+    }
+
+    private static void WriteCurrent(CurrentState state)
+    {
+        try
+        {
+            Directory.CreateDirectory(DataDir);
+            string path = Path.Combine(DataDir, "current.json");
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(state));
+            File.Move(tmp, path, true);
+        }
+        catch { }
     }
 
     public void CloseRunningApp()
@@ -358,22 +410,27 @@ public sealed class InstallEngine
         string[] files = { "settings.json", "device.json" };
         foreach (string file in files)
         {
-            try
+            foreach (string root in new[] { DataDir, InstallDir })
             {
-                string source = Path.Combine(InstallDir, file);
-                if (File.Exists(source)) File.Copy(source, Path.Combine(destination, file), true);
+                try
+                {
+                    string source = Path.Combine(root, file);
+                    string target = Path.Combine(destination, file);
+                    if (File.Exists(source) && !File.Exists(target)) File.Copy(source, target, true);
+                }
+                catch { }
             }
-            catch { }
         }
     }
 
     private void RestoreUserFiles(string source)
     {
+        Directory.CreateDirectory(DataDir);
         foreach (string file in Directory.GetFiles(source))
         {
             try
             {
-                File.Copy(file, Path.Combine(InstallDir, Path.GetFileName(file)), true);
+                File.Copy(file, Path.Combine(DataDir, Path.GetFileName(file)), true);
             }
             catch { }
         }
@@ -406,6 +463,25 @@ public sealed class InstallEngine
                 Thread.Sleep(350);
             }
         }
+    }
+
+    private static void GrantCurrentUserWrite(string directory)
+    {
+        try
+        {
+            SecurityIdentifier? user = WindowsIdentity.GetCurrent().User;
+            if (user == null) return;
+            var info = new DirectoryInfo(directory);
+            var security = info.GetAccessControl();
+            security.AddAccessRule(new FileSystemAccessRule(
+            user,
+            FileSystemRights.Modify,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+            info.SetAccessControl(security);
+        }
+        catch { }
     }
 
     private bool ExtractPayload(IProgress<InstallProgress>? progress)
@@ -473,52 +549,43 @@ public sealed class InstallEngine
 
     private string RepairCurrentJson()
     {
-        string path = Path.Combine(InstallDir, "current.json");
-        var current = ReadCurrent();
-        bool valid = current != null
-        && !string.IsNullOrWhiteSpace(current.Dir)
-        && File.Exists(Path.Combine(InstallDir, current.Dir, "Aerisflow.exe"));
+        // The payload ships a current.json that points at the version we just
+        // extracted. The live pointer now lives in LocalAppData, not Program Files.
+        var payload = ReadCurrentFrom(Path.Combine(InstallDir, "current.json"));
+        string dir = payload?.Dir ?? "";
+        string version = Normalize(payload?.Version);
 
-        if (valid)
+        if (string.IsNullOrWhiteSpace(dir) || !File.Exists(Path.Combine(InstallDir, dir, "Aerisflow.exe")))
         {
-            string found = Normalize(current!.Version);
-            if (string.IsNullOrWhiteSpace(found)) found = Normalize(current.Dir.Replace("app-", ""));
-            if (string.IsNullOrWhiteSpace(found)) found = PayloadVersion;
-            if (!string.Equals(found, current.Version, StringComparison.Ordinal))
+            string? appDir = null;
+            try
             {
-                current.Version = found;
-                try { File.WriteAllText(path, JsonSerializer.Serialize(current)); } catch { }
+                appDir = Directory.GetDirectories(InstallDir, "app-*")
+                .Where(d => File.Exists(Path.Combine(d, "Aerisflow.exe")))
+                .OrderByDescending(d => Path.GetFileName(d), new VersionOrder())
+                .FirstOrDefault();
             }
-            return found;
+            catch { }
+            dir = appDir != null ? Path.GetFileName(appDir) : "";
+            version = "";
         }
 
-        string? appDir = null;
-        try
-        {
-            appDir = Directory.GetDirectories(InstallDir, "app-*")
-            .Where(d => File.Exists(Path.Combine(d, "Aerisflow.exe")))
-            .OrderByDescending(d => Path.GetFileName(d), new VersionOrder())
-            .FirstOrDefault();
-        }
-        catch { }
-
-        string dir = appDir != null ? Path.GetFileName(appDir) : "";
-        string version = !string.IsNullOrWhiteSpace(dir) ? Normalize(dir.Replace("app-", "")) : "";
+        if (string.IsNullOrWhiteSpace(version) && !string.IsNullOrWhiteSpace(dir))
+        version = Normalize(dir.Replace("app-", ""));
 
         if (string.IsNullOrWhiteSpace(version) && File.Exists(Path.Combine(InstallDir, "Aerisflow.exe")))
-        {
-            version = Normalize(FileVersionInfo.GetVersionInfo(Path.Combine(InstallDir, "Aerisflow.exe")).FileVersion);
-        }
+        version = Normalize(FileVersionInfo.GetVersionInfo(Path.Combine(InstallDir, "Aerisflow.exe")).FileVersion);
+
         if (string.IsNullOrWhiteSpace(version)) version = PayloadVersion;
 
-        var repaired = new CurrentState
+        var current = ReadCurrent();
+        WriteCurrent(new CurrentState
         {
             Version = version,
             Dir = dir,
-            Previous = current?.Dir,
-        };
-        try { File.WriteAllText(path, JsonSerializer.Serialize(repaired)); } catch { }
-        return repaired.Version;
+            Previous = current?.Dir ?? payload?.Previous,
+        });
+        return version;
     }
 
     private void ApplyShortcuts(InstallOptions options, string target)
@@ -578,6 +645,7 @@ public sealed class InstallEngine
             using (var appKey = Registry.CurrentUser.CreateSubKey(AppKeyPath))
             {
                 appKey?.SetValue("InstallDir", InstallDir);
+                appKey?.SetValue("DataDir", DataDir);
                 appKey?.SetValue("Version", version);
                 appKey?.SetValue("InstalledAt", DateTime.UtcNow.ToString("O"));
             }

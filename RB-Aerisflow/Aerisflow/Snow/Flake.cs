@@ -108,4 +108,5 @@ public struct Flake
     public double SpinSpeed;
     public double LeafFade;
     public double LeafBaseAlpha;
+    public bool NoLanding;
 }

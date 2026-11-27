@@ -35,7 +35,7 @@ public sealed class AppSettings
     public double MistHue { get; set; } = 205;
     public double MistSat { get; set; } = 0.1;
 
-    public static string PathFile => Path.Combine(UpdateConfig.RootDir, "settings.json");
+    public static string PathFile => Path.Combine(UpdateConfig.DataDir, "settings.json");
 
     public static AppSettings Load()
     {

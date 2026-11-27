@@ -9,6 +9,7 @@
     <RootNamespace>Aerisflow.Installer</RootNamespace>
     <Version>1.1.2</Version>
     <ApplicationIcon>..\..\Aerisflow\Aerisflow.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
