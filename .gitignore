@@ -400,3 +400,6 @@ FodyWeavers.xsd
 # JetBrains Rider
 *.sln.iml
 /RB-Aerisflow/build
+build/dist/Aerisflow.Installer.exe
+build/dist/AerisflowSetup.exe
+build/payload/app-1.1.3/Aerisflow.exe
