@@ -1,5 +1,6 @@
 param(
     [switch]$FrameworkDependent,
+    [switch]$Portable,
     [string]$Configuration = "Release",
     [string]$Version = "",
     [ValidateSet("stable", "beta")][string]$Channel = "stable",
@@ -92,7 +93,7 @@ if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
 $appFolder = "app-$Version"
 $selfContained = if ($FrameworkDependent) { "false" } else { "true" }
 $trimLauncher = $TrimLauncher -and (-not $FrameworkDependent)
-$enableUiAccess = ($null -ne $codeSignCert)
+$enableUiAccess = ($null -ne $codeSignCert -and -not $Portable)
 
 Write-Host "Aerisflow installer build" -ForegroundColor Cyan
 Write-Host "  configuration : $Configuration"
@@ -101,6 +102,8 @@ Write-Host "  channel       : $Channel"
 Write-Host "  update format : $UpdateFormat"
 Write-Host "  rollout       : $Rollout%"
 Write-Host "  runtime       : win-x64 ($(if ($FrameworkDependent) { 'framework-dependent' } else { 'self-contained' }))"
+Write-Host "  ui access     : $(if ($enableUiAccess) { 'enabled' } else { 'disabled' })"
+Write-Host "  portable      : $Portable"
 Write-Host "  launcher trim : $trimLauncher"
 Write-Host "  changelog     : GitHub release body"
 if ($null -eq $codeSignCert) {

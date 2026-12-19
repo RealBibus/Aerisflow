@@ -18,6 +18,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\Aerisflow\Logging\AppLog.cs" Link="Logging\AppLog.cs" />
     <Resource Include="..\..\Aerisflow\Aerisflow.ico" Link="Aerisflow.ico" />
   </ItemGroup>
 

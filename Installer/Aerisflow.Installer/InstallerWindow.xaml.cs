@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using Aerisflow.Logging;
 
 namespace Aerisflow.Installer;
 
@@ -130,6 +131,7 @@ public partial class InstallerWindow : Window
     {
         _installed = _engine.IsInstalled;
         string version = _engine.InstalledVersion;
+        AppLog.Info($"Installer state: Installed={_installed}; Version={version}; InstallDir={_engine.InstallDir}; UninstallMode={_uninstallMode}");
 
         if (_uninstallMode)
         {
@@ -213,6 +215,7 @@ public partial class InstallerWindow : Window
         }
         catch (Exception ex)
         {
+            AppLog.Error("Installation failed in installer window", ex);
             StatusText.Text = "Install failed";
             FootnoteText.Text = ex.Message;
         }
@@ -246,6 +249,7 @@ public partial class InstallerWindow : Window
         }
         catch (Exception ex)
         {
+            AppLog.Error("Uninstallation failed in installer window", ex);
             StatusText.Text = "Uninstall failed";
             FootnoteText.Text = ex.Message;
             SetBusy(false);

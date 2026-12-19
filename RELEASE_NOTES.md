@@ -85,6 +85,9 @@ A major Aerisflow update with new leaf and sakura modes, standalone lightning, a
 - Fixed application startup when building without a code-signing certificate. `uiAccess` is now enabled only for signed builds, so Windows no longer blocks unsigned executables with `requires elevation`.
 - Verified that both `Aerisflow.exe` and `Launcher.exe` start successfully.
 - The app, launcher, and installer are Authenticode-signed when `-CodeSignThumbprint` or `-CodeSignPfx` is supplied.
+- Added diagnostic logging to the installer, launcher, and application at `%LocalAppData%\Aerisflow\logs\Aerisflow.log`.
+- Fixed the false “already installed” state by requiring an actual `Aerisflow.exe` and cleaning stale per-user state during uninstall.
+- Added `-Portable` for signed builds without UIAccess on computers where the signing certificate is not trusted.
 
 ## Technical changes
 

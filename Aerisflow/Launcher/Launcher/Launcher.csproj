@@ -12,4 +12,8 @@
     <DebugType>None</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Logging\AppLog.cs" Link="Logging\AppLog.cs" />
+  </ItemGroup>
 </Project>

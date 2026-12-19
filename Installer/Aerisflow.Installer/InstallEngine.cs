@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using Aerisflow.Logging;
 using Microsoft.Win32;
 
 namespace Aerisflow.Installer;
@@ -55,6 +56,7 @@ public sealed class InstallEngine
     {
         InstallDir = ResolveInstallDir();
         PayloadVersion = ResolvePayloadVersion();
+        AppLog.Info($"Installer initialized: InstallDir={InstallDir}; PayloadVersion={PayloadVersion}; Log={AppLog.LogFile}");
     }
 
     public bool IsInstalled
@@ -63,14 +65,13 @@ public sealed class InstallEngine
         {
             try
             {
-                return File.Exists(Path.Combine(DataDir, "current.json"))
-                || File.Exists(Path.Combine(InstallDir, "current.json"))
-                || File.Exists(Path.Combine(InstallDir, "Aerisflow.exe"))
-                || (Directory.Exists(InstallDir) && Directory.GetDirectories(InstallDir, "app-*").Length > 0)
-                || (Directory.Exists(DataDir) && Directory.GetDirectories(DataDir, "app-*").Length > 0);
+                string? executable = ResolveInstalledExe();
+                AppLog.Info($"Install state check: InstallDir={InstallDir}; DataDir={DataDir}; Executable={executable ?? "<none>"}");
+                return executable != null;
             }
-            catch
+            catch (Exception ex)
             {
+                AppLog.Error("Install state check failed", ex);
                 return false;
             }
         }
@@ -82,6 +83,13 @@ public sealed class InstallEngine
         {
             try
             {
+                string? executable = ResolveInstalledExe();
+                if (executable == null)
+                {
+                    AppLog.Info("Installed version requested, but no Aerisflow.exe was found.");
+                    return "";
+                }
+
                 var current = ReadCurrent();
                 if (!string.IsNullOrWhiteSpace(current?.Version)) return current.Version;
                 string payloadCurrent = Path.Combine(InstallDir, "current.json");
@@ -213,6 +221,7 @@ public sealed class InstallEngine
     {
         Report(progress, 0.01, "Preparing…");
         InstallDir = ResolveInstallDir();
+        AppLog.Info($"Install started: InstallDir={InstallDir}; PayloadVersion={PayloadVersion}; StartWithWindows={options.StartWithWindows}; LaunchAfterInstall={options.LaunchAfterInstall}");
         CloseRunningApp();
 
         string temp = Path.Combine(Path.GetTempPath(), "AerisflowSetup-" + Guid.NewGuid().ToString("N"));
@@ -247,6 +256,12 @@ public sealed class InstallEngine
             Report(progress, 0.98, "Done.");
             if (options.LaunchAfterInstall) Launch();
             Report(progress, 1.0, "Aerisflow " + version + " is installed.");
+            AppLog.Info($"Install completed: Version={version}; Target={target}");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Install engine failed", ex);
+            throw;
         }
         finally
         {
@@ -256,6 +271,7 @@ public sealed class InstallEngine
 
     public void Uninstall(IProgress<InstallProgress>? progress = null)
     {
+        AppLog.Info($"Uninstall started: InstallDir={InstallDir}; DataDir={DataDir}");
         Report(progress, 0.02, "Closing Aerisflow…");
         CloseRunningApp();
         InstallDir = ResolveInstallDir();
@@ -289,18 +305,33 @@ public sealed class InstallEngine
             }
         }
 
+        CleanPerUserInstallState();
         Report(progress, 1.0, "Aerisflow was removed.");
+        AppLog.Info("Uninstall completed.");
     }
 
     public void Launch()
     {
         string target = ResolveLaunchTarget();
-        if (!File.Exists(target)) return;
-        Process.Start(new ProcessStartInfo(target)
+        AppLog.Info($"Launch requested from installer: Target={target}");
+        if (!File.Exists(target))
         {
-            UseShellExecute = true,
-            WorkingDirectory = Path.GetDirectoryName(target) ?? InstallDir,
-        });
+            AppLog.Error($"Launch target does not exist: {target}");
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(target)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = Path.GetDirectoryName(target) ?? InstallDir,
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"Installer could not start {target}", ex);
+            throw;
+        }
     }
 
     public string ResolveLaunchTarget()
@@ -356,6 +387,33 @@ public sealed class InstallEngine
             for (int i = 0; i < numbers.Length && i < parts.Length; i++) int.TryParse(parts[i], out numbers[i]);
             return numbers;
         }
+    }
+
+    private string? ResolveInstalledExe()
+    {
+        var current = ReadCurrent();
+        if (current != null && !string.IsNullOrWhiteSpace(current.Dir))
+        {
+            foreach (string root in new[] { InstallDir, DataDir })
+            {
+                try
+                {
+                    string candidate = Path.Combine(root, current.Dir, "Aerisflow.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
+            }
+        }
+
+        string direct = Path.Combine(InstallDir, "Aerisflow.exe");
+        if (File.Exists(direct)) return direct;
+
+        if (!Directory.Exists(InstallDir)) return null;
+        return Directory.GetDirectories(InstallDir, "app-*")
+        .Where(d => File.Exists(Path.Combine(d, "Aerisflow.exe")))
+        .OrderByDescending(d => Path.GetFileName(d), new VersionOrder())
+        .Select(d => Path.Combine(d, "Aerisflow.exe"))
+        .FirstOrDefault();
     }
 
     private CurrentState? ReadCurrent() => ReadCurrentFrom(Path.Combine(DataDir, "current.json"));
@@ -433,6 +491,30 @@ public sealed class InstallEngine
                 File.Copy(file, Path.Combine(DataDir, Path.GetFileName(file)), true);
             }
             catch { }
+        }
+    }
+
+    private void CleanPerUserInstallState()
+    {
+        try
+        {
+            if (!Directory.Exists(DataDir)) return;
+            foreach (string directory in Directory.GetDirectories(DataDir, "app-*"))
+            {
+                try { Directory.Delete(directory, true); }
+                catch (Exception ex) { AppLog.Error($"Could not remove old app directory: {directory}", ex); }
+            }
+            foreach (string file in new[] { "current.json", "healthy.ok", "staged.ok" })
+            {
+                string path = Path.Combine(DataDir, file);
+                try { if (File.Exists(path)) File.Delete(path); }
+                catch (Exception ex) { AppLog.Error($"Could not remove old state file: {path}", ex); }
+            }
+            AppLog.Info($"Old per-user install state cleaned: {DataDir}");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Could not clean per-user install state", ex);
         }
     }
 

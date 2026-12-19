@@ -119,7 +119,9 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1 -CodeSignPfx cert.p
 The result is `build\dist\AerisflowSetup.exe`. Add `-FrameworkDependent` for a much smaller installer
 that requires the .NET 10 desktop runtime. A code-signing certificate whose chain reaches Trusted Root is
 required for UIAccess; without `-CodeSignPfx` or `-CodeSignThumbprint` the build still works, but the
-released app cannot draw over Start. The installer grants the current user write access only to its own
+released app cannot draw over Start. Use `-Portable` to create a signed build without UIAccess for
+computers where the certificate is not trusted; it launches normally but does not draw over Start.
+The installer grants the current user write access only to its own
 `Program Files\Aerisflow` folder so the app can apply signed updates without a UAC prompt.
 
 Start with Windows is written to the per-user `Run` key and resolves the real executable path (the

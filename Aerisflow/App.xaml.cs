@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
+using Aerisflow.Logging;
 using Aerisflow.Native;
 using Aerisflow.UI;
 using Aerisflow.Updating;
@@ -27,10 +28,17 @@ public partial class App : global::System.Windows.Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        AppLog.Info($"Application starting: Process={Environment.ProcessPath}; BaseDirectory={AppContext.BaseDirectory}");
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            AppLog.Error($"Unhandled AppDomain exception: {e.ExceptionObject}", e.ExceptionObject as Exception);
+        DispatcherUnhandledException += (_, e) => AppLog.Error("Unhandled dispatcher exception", e.Exception);
 
+        try
+        {
         _instanceMutex = new Mutex(true, @"Local\Aerisflow.SingleInstance", out bool created);
         if (!created)
         {
+            AppLog.Info("Another Aerisflow instance is already running.");
             _instanceMutex.Dispose();
             _instanceMutex = null;
             Shutdown();
@@ -39,6 +47,7 @@ public partial class App : global::System.Windows.Application
 
         Engine = _engine;
         var settings = AppSettings.Load();
+        AppLog.Info($"Settings loaded from {AppSettings.PathFile}");
         _settings = settings;
         _engine.Intensity = settings.Intensity;
         _engine.Opacity = settings.Opacity;
@@ -89,6 +98,7 @@ public partial class App : global::System.Windows.Application
         _shakeTimer.Start();
 
         _overlay = GpuSnowOverlay.TryCreate(_engine);
+        AppLog.Info(_overlay == null ? "GPU overlay initialization failed; tray will remain available." : "GPU overlay started.");
 
         UpdateManager.StageStarted += OnUpdateStageStarted;
         UpdateManager.StageProgress += OnUpdateStageProgress;
@@ -96,6 +106,13 @@ public partial class App : global::System.Windows.Application
         UpdateManager.StageFailed += OnUpdateStageFailed;
         UpdateManager.Attach(this);
         if (UpdateManager.IsStaged) NotifyStagedUpdate("downloaded earlier");
+        AppLog.Info("Application startup completed.");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Application startup failed", ex);
+            Shutdown();
+        }
     }
 
     private void OnLightningStruck(LightningStrike strike)
@@ -214,6 +231,7 @@ public partial class App : global::System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        AppLog.Info("Application exiting.");
         if (_instanceMutex != null)
         {
             try { _instanceMutex.ReleaseMutex(); } catch { }

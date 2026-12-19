@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
+using Aerisflow.Logging;
 
 internal static class Program
 {
@@ -15,32 +16,63 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        string root = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
-        Current current = ReadCurrent(root);
+        try
+        {
+            string root = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+            AppLog.Info($"Launcher starting: Root={root}; Args={string.Join(" ", args)}");
+            Current current = ReadCurrent(root);
+            AppLog.Info($"Current state: Version={current.Version}; Dir={current.Dir}; Previous={current.Previous}");
 
-        string? target = Resolve(root, current.Dir) ?? Resolve(root, current.Previous) ?? Newest(root, null);
-        if (target == null) return 3;
+            string? target = Resolve(root, current.Dir) ?? Resolve(root, current.Previous) ?? Newest(root, null);
+            AppLog.Info($"Resolved target: {target ?? "<none>"}");
+            if (target == null)
+            {
+                AppLog.Error("No Aerisflow executable was found.");
+                return 3;
+            }
 
-        WaitForAppExit(10000);
-        WaitForUnlock(target, 8000);
-        ClearHealth(target);
+            WaitForAppExit(10000);
+            WaitForUnlock(target, 8000);
+            ClearHealth(target);
 
-        DateTime started = DateTime.UtcNow;
-        Process? app = Start(target, args);
-        if (app != null && Healthy(app, target, started)) return 0;
+            DateTime started = DateTime.UtcNow;
+            Process? app = Start(target, args);
+            AppLog.Info($"Start requested for {target}; Process={(app == null ? "<null>" : app.Id.ToString())}");
+            if (app != null && Healthy(app, target, started))
+            {
+                AppLog.Info($"Application is healthy: {target}");
+                return 0;
+            }
+            AppLog.Error($"Application health check failed: {target}");
 
-        string? fallback = Resolve(root, current.Previous) ?? Newest(root, target);
-        if (fallback == null || Same(fallback, target)) return app == null ? 4 : 0;
+            string? fallback = Resolve(root, current.Previous) ?? Newest(root, target);
+            AppLog.Info($"Fallback target: {fallback ?? "<none>"}");
+            if (fallback == null || Same(fallback, target))
+            {
+                AppLog.Error("No usable fallback application was found.");
+                return app == null ? 4 : 0;
+            }
 
-        WaitForAppExit(10000);
-        WaitForUnlock(fallback, 8000);
-        ClearHealth(fallback);
+            WaitForAppExit(10000);
+            WaitForUnlock(fallback, 8000);
+            ClearHealth(fallback);
 
-        Process? back = Start(fallback, args);
-        if (back == null) return 4;
+            Process? back = Start(fallback, args);
+            if (back == null)
+            {
+                AppLog.Error($"Could not start fallback application: {fallback}");
+                return 4;
+            }
 
-        WriteCurrent(root, fallback, current.Dir);
-        return 0;
+            WriteCurrent(root, fallback, current.Dir);
+            AppLog.Info($"Fallback application started: {fallback}");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Launcher unhandled exception", ex);
+            return 5;
+        }
     }
 
     private static Process? Start(string exe, string[] args)
@@ -59,8 +91,9 @@ internal static class Program
             foreach (string arg in args) psi.ArgumentList.Add(arg);
             return Process.Start(psi);
         }
-        catch
+        catch (Exception ex)
         {
+            AppLog.Error($"Process.Start failed for {exe}", ex);
             return null;
         }
     }
@@ -185,7 +218,10 @@ internal static class Program
             state.Dir = ReadString(document.RootElement, "dir");
             state.Previous = ReadString(document.RootElement, "previous");
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLog.Error("Could not read current version state", ex);
+        }
         return state;
     }
 
@@ -245,7 +281,10 @@ internal static class Program
                 File.Move(legacyTmp, legacy, true);
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            AppLog.Error("Could not write current version state", ex);
+        }
     }
 
     private sealed class Current
