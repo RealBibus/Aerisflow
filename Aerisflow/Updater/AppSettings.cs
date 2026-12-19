@@ -35,14 +35,28 @@ public sealed class AppSettings
     public double MistHue { get; set; } = 205;
     public double MistSat { get; set; } = 0.1;
 
-    public static string PathFile => Path.Combine(UpdateConfig.DataDir, "settings.json");
+    public static string PathFile => UpdateConfig.SettingsPath;
+    private static string LegacyPathFile => UpdateConfig.LegacySettingsPath;
 
     public static AppSettings Load()
     {
+        string path = PathFile;
+        bool migrate = false;
+        if (!File.Exists(path) && File.Exists(LegacyPathFile)
+            && !string.Equals(path, LegacyPathFile, StringComparison.OrdinalIgnoreCase))
+        {
+            path = LegacyPathFile;
+            migrate = true;
+        }
+
         try
         {
-            if (File.Exists(PathFile))
-            return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(PathFile)) ?? new AppSettings();
+            if (File.Exists(path))
+            {
+                var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) ?? new AppSettings();
+                if (migrate) settings.Save();
+                return settings;
+            }
         }
         catch { }
         return new AppSettings();
@@ -52,6 +66,7 @@ public sealed class AppSettings
     {
         try
         {
+            Directory.CreateDirectory(UpdateConfig.DataDir);
             string tmp = PathFile + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(tmp, PathFile, true);

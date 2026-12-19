@@ -135,16 +135,23 @@ The app reads releases from `RealBibus/Aerisflow` on GitHub. Every installed bui
 1. `manifest.json` and `manifest.sig` are downloaded from the newest non-prerelease GitHub release.
 2. The RSA-SHA256 signature is verified with the public key baked into the app; unsigned or modified
    manifests are ignored.
-3. Every listed file is verified against its SHA-256. Files that did not change are copied from the
-   current version, changed files are downloaded.
+3. The signed manifest describes either one ZIP archive (current format) or the legacy list of files.
+   The archive and every legacy file are verified against SHA-256 before they are used. Unchanged legacy
+   files are copied from the current version instead of being downloaded again.
 4. The complete version is staged into `%LocalAppData%\Aerisflow\updates\app-<version>` without touching
-   the running app.
+   the running app. ZIP entries are checked so they cannot escape the staging folder.
 5. On sign-out, shutdown or a normal exit the staged files are copied into the matching `app-<version>`
    folder in Program Files, then `current.json` in LocalAppData is switched. The next launch uses it
    through `Launcher.exe`. A staged version is also adopted at startup if the previous shutdown was abrupt.
 
-There is no modal prompt: the download happens quietly in the background, the tray flyout shows an
-"installs on shutdown" status and Windows shows a system notification when the download is ready.
+During migration from 1.1.x, the updater and launcher accept both the old pointer next to
+`Launcher.exe` and the current pointer in LocalAppData. The newer pointer is mirrored to both locations
+so an older launcher can still boot the updated app. Settings and the device id are migrated from the
+old per-user folder as well.
+
+There is no modal prompt: the download happens quietly in the background. The tray flyout shows the
+current percentage and an "installs on shutdown" status, the tray icon tooltip shows download progress,
+and Windows shows a system notification when the download is ready.
 The `Auto-update` switch disables all background checks and downloads; `Check for updates` still works
 manually. `Restart now` is available for impatient users.
 
@@ -152,22 +159,32 @@ manually. `Restart now` is available for impatient users.
 
 `build-installer.ps1` also creates a signed update bundle in `build\release\<version>`:
 
+By default, releases after 1.2 use one ZIP archive instead of separate application assets:
+
 ```
-AerisflowSetup.exe   installer for new users
-manifest.json        update manifest (version, hashes, notes)
+AerisflowSetup.exe   self-contained installer with the application payload embedded
+manifest.json        signed update manifest with archive name, size and SHA-256
 manifest.sig         RSA signature of the manifest
-Aerisflow.exe        changed app file (asset)
-Aerisflow.ico        unchanged asset
-UPLOAD.txt           exact asset list
+app-<version>.zip    complete application update archive
+UPLOAD.txt           exact asset list (not uploaded)
 ```
 
+For the 1.2 migration release, use `-UpdateFormat legacy` so versions that still use the old updater can
+install it. That mode emits the legacy per-file assets and a `files` list in `manifest.json`:
+
+```
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Version 1.2.0 -UpdateFormat legacy
+```
+
+For subsequent releases the default is `-UpdateFormat zip`; the updater in 1.2 understands both formats.
 Create a GitHub release tagged `v<version>` in `RealBibus/Aerisflow`, mark it as a normal (not
 pre-release) release, and upload every file from that folder. The update signing key stays private in
 `Aerisflow\Keys\private.pem`; only `public.txt` (already compiled into the app) may be published.
 
 > `build-installer.ps1` signs the app, launcher and setup with Authenticode when a code-signing
 > certificate is supplied (`-CodeSignPfx` or `-CodeSignThumbprint`). UIAccess also requires that
-> certificate chain to be trusted by Windows and the executable to stay under Program Files. Without it,
+> certificate chain to be trusted by Windows and the executable to stay under Program Files. Unsigned
+> builds launch normally, but UIAccess is embedded only when a certificate is supplied. Without it,
 > Windows SmartScreen shows an "unknown publisher" warning and Start is drawn above the snow. The update
 > manifest itself is always signed with the repository RSA key, so update payloads cannot be swapped
 > silently.

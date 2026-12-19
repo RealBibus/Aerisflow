@@ -3,6 +3,7 @@ param(
     [string]$Configuration = "Release",
     [string]$Version = "",
     [ValidateSet("stable", "beta")][string]$Channel = "stable",
+    [ValidateSet("legacy", "zip")][string]$UpdateFormat = "zip",
     [ValidateRange(1, 100)][int]$Rollout = 100,
     [bool]$TrimLauncher = $true,
     [string]$CodeSignPfx = "",
@@ -82,26 +83,28 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 $Version = "$Version".Trim().TrimStart('v', 'V')
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    throw "Version is empty. Set <Version> in $appProject or pass -Version 1.1.3."
+    throw "Version is empty. Set <Version> in $appProject or pass -Version 1.2.0."
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-    throw "Version '$Version' must be numeric like 1.1.3."
+    throw "Version '$Version' must be numeric like 1.2.0."
 }
 
 $appFolder = "app-$Version"
 $selfContained = if ($FrameworkDependent) { "false" } else { "true" }
 $trimLauncher = $TrimLauncher -and (-not $FrameworkDependent)
+$enableUiAccess = ($null -ne $codeSignCert)
 
 Write-Host "Aerisflow installer build" -ForegroundColor Cyan
 Write-Host "  configuration : $Configuration"
 Write-Host "  version       : $Version"
 Write-Host "  channel       : $Channel"
+Write-Host "  update format : $UpdateFormat"
 Write-Host "  rollout       : $Rollout%"
 Write-Host "  runtime       : win-x64 ($(if ($FrameworkDependent) { 'framework-dependent' } else { 'self-contained' }))"
 Write-Host "  launcher trim : $trimLauncher"
 Write-Host "  changelog     : GitHub release body"
 if ($null -eq $codeSignCert) {
-    Write-Host "  code signing  : OFF (UIAccess will not be granted without a trusted signature)" -ForegroundColor Yellow
+    Write-Host "  code signing  : OFF (UIAccess disabled; unsigned build will launch normally)" -ForegroundColor Yellow
 }
 else {
     Write-Host "  code signing  : $($codeSignCert.Subject)"
@@ -125,7 +128,7 @@ $commonArgs = @(
     "-p:Version=$Version",
     "-p:FileVersion=$Version",
     "-p:InformationalVersion=$Version",
-    "-p:EnableUiAccess=true"
+    "-p:EnableUiAccess=$enableUiAccess"
 )
 
 $appOutput = Join-Path $payload $appFolder
@@ -186,6 +189,7 @@ $installerExe = Join-Path $dist "Aerisflow.Installer.exe"
 if (-not (Test-Path $installerExe)) { throw "Aerisflow.Installer.exe missing in $dist" }
 $setup = Join-Path $dist "AerisflowSetup.exe"
 Copy-Item $installerExe $setup -Force
+Remove-Item $installerExe -Force
 Sign-AuthenticodeFile $setup $codeSignCert $TimestampServer
 
 $readme = @"
@@ -214,8 +218,20 @@ Set-Content -Path $emptyNotes -Value "" -Encoding UTF8 -NoNewline
 & dotnet build $signProject -c $Configuration --nologo -v q
 if ($LASTEXITCODE -ne 0) { throw "Sign tool build failed." }
 
+$updateArchive = $null
+if ($UpdateFormat -eq "zip") {
+    $updateArchive = Join-Path $releaseDir "app-$Version.zip"
+    if (Test-Path $updateArchive) { Remove-Item $updateArchive -Force }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $appOutput, $updateArchive, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    if (-not (Test-Path $updateArchive)) { throw "Update archive was not created." }
+}
+
 $manifestPath = Join-Path $releaseDir "manifest.json"
-& dotnet run --project $signProject -c $Configuration --no-build -- manifest $appOutput $Version $Channel $Rollout $emptyNotes $manifestPath
+$manifestArgs = @("manifest", $appOutput, $Version, $Channel, $Rollout, $emptyNotes, $manifestPath)
+if ($null -ne $updateArchive) { $manifestArgs += $updateArchive }
+& dotnet run --project $signProject -c $Configuration --no-build -- @manifestArgs
 if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed." }
 
 $signaturePath = Join-Path $releaseDir "manifest.sig"
@@ -226,14 +242,19 @@ if ($LASTEXITCODE -ne 0) { throw "Manifest signing failed." }
 if ($LASTEXITCODE -ne 0) { throw "Manifest signature check failed." }
 
 $assetNames = @()
-foreach ($file in Get-ChildItem $appOutput -Recurse -File) {
-    $relative = $file.FullName.Substring($appOutput.Length).TrimStart('\', '/').Replace('\', '/')
-    if ($relative -match '(^|/)(healthy\.ok|staged\.ok|settings\.json|device\.json|current\.json)$') { continue }
-    if ($relative.EndsWith('.pdb', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+if ($null -ne $updateArchive) {
+    $assetNames += Split-Path $updateArchive -Leaf
+}
+else {
+    foreach ($file in Get-ChildItem $appOutput -Recurse -File) {
+        $relative = $file.FullName.Substring($appOutput.Length).TrimStart('\', '/').Replace('\', '/')
+        if ($relative -match '(^|/)(healthy\.ok|staged\.ok|settings\.json|device\.json|current\.json)$') { continue }
+        if ($relative.EndsWith('.pdb', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
 
-    $asset = $relative.Replace('/', '_')
-    Copy-Item $file.FullName (Join-Path $releaseDir $asset) -Force
-    $assetNames += $asset
+        $asset = $relative.Replace('/', '_')
+        Copy-Item $file.FullName (Join-Path $releaseDir $asset) -Force
+        $assetNames += $asset
+    }
 }
 Copy-Item $setup (Join-Path $releaseDir "AerisflowSetup.exe") -Force
 
@@ -243,6 +264,7 @@ Aerisflow $Version - GitHub release assets
 Repository: $repo
 Tag: v$Version
 Channel: $Channel
+Update format: $UpdateFormat
 Rollout: $Rollout%
 
 Upload every file from this folder to the release:

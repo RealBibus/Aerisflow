@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Aerisflow.Sign;
 
@@ -23,7 +24,7 @@ internal static class Program
     private static void Usage()
     {
         Console.WriteLine("genkeys <outDir>");
-        Console.WriteLine("manifest <appDir> <version> <channel> <rollout> <notesFile> <outManifest>");
+        Console.WriteLine("manifest <appDir> <version> <channel> <rollout> <notesFile> <outManifest> [updateZip]");
         Console.WriteLine("sign <manifest> <privateKeyPem> <outSig>");
         Console.WriteLine("verify <manifest> <sig> <publicKeyBase64File>");
     }
@@ -48,17 +49,30 @@ internal static class Program
         int rollout = int.Parse(args[4]);
         string notes = File.ReadAllText(args[5]);
         string outPath = args[6];
+        string? updateZip = args.Length > 7 ? args[7] : null;
 
+        object? archive = null;
         var files = new System.Collections.Generic.List<object>();
-        foreach (var f in Directory.GetFiles(appDir, "*", SearchOption.AllDirectories))
+        if (!string.IsNullOrWhiteSpace(updateZip))
         {
-            string rel = Path.GetRelativePath(appDir, f).Replace('\\', '/');
-            if (rel is "healthy.ok" or "staged.ok" or "settings.json" or "device.json" or "current.json") continue;
-            if (rel.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!File.Exists(updateZip)) { Console.WriteLine("update zip not found: " + updateZip); return 1; }
             using var sha = SHA256.Create();
-            using var fs = File.OpenRead(f);
+            using var fs = File.OpenRead(updateZip);
             string hash = Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
-            files.Add(new { path = rel, sha256 = hash, size = new FileInfo(f).Length, asset = rel.Replace('/', '_') });
+            archive = new { asset = Path.GetFileName(updateZip), sha256 = hash, size = new FileInfo(updateZip).Length };
+        }
+        else
+        {
+            foreach (var f in Directory.GetFiles(appDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(appDir, f).Replace('\\', '/');
+                if (rel is "healthy.ok" or "staged.ok" or "settings.json" or "device.json" or "current.json") continue;
+                if (rel.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)) continue;
+                using var sha = SHA256.Create();
+                using var fs = File.OpenRead(f);
+                string hash = Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
+                files.Add(new { path = rel, sha256 = hash, size = new FileInfo(f).Length, asset = rel.Replace('/', '_') });
+            }
         }
 
         var manifest = new
@@ -68,9 +82,15 @@ internal static class Program
             rollout_percent = rollout,
             release_notes = notes,
             entry = "Aerisflow.exe",
+            archive,
             files,
         };
-        File.WriteAllText(outPath, JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }));
+        var options = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        };
+        File.WriteAllText(outPath, JsonSerializer.Serialize(manifest, options));
         Console.WriteLine("manifest written: " + outPath);
         return 0;
     }

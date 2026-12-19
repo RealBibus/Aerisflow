@@ -15,6 +15,17 @@ public sealed class TrayIcon : IDisposable
 
     public Action? OnOpenMenu;
 
+    /// <summary>Updates the text shown when the pointer hovers over the tray icon.</summary>
+    public void SetToolTip(string text)
+    {
+        if (_notifyIcon == null) return;
+        try
+        {
+            _notifyIcon.Text = string.IsNullOrWhiteSpace(text) ? "Aerisflow" : text;
+        }
+        catch { }
+    }
+
     /// <summary>Shows a short system notification from the tray icon.</summary>
     public void ShowNotification(string title, string message)
     {

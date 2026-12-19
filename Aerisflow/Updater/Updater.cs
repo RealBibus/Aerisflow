@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -29,6 +30,11 @@ public static class UpdateConfig
     public static string DataDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Aerisflow");
     public static string CurrentPath => Path.Combine(DataDir, "current.json");
+    public static string LegacyCurrentPath => Path.Combine(RootDir, "current.json");
+    public static string SettingsPath => Path.Combine(DataDir, "settings.json");
+    public static string LegacySettingsPath => Path.Combine(RootDir, "settings.json");
+    public static string DevicePath => Path.Combine(DataDir, "device.json");
+    public static string LegacyDevicePath => Path.Combine(RootDir, "device.json");
     public static string StageRoot => Path.Combine(DataDir, "updates");
     public static string UpdateRequestPath => Path.Combine(DataDir, "apply-update.json");
 
@@ -53,6 +59,13 @@ public sealed class ManifestFile
     [JsonPropertyName("asset")] public string Asset { get; set; } = "";
 }
 
+public sealed class ManifestArchive
+{
+    [JsonPropertyName("asset")] public string Asset { get; set; } = "";
+    [JsonPropertyName("sha256")] public string Sha256 { get; set; } = "";
+    [JsonPropertyName("size")] public long Size { get; set; }
+}
+
 public sealed class UpdateManifest
 {
     [JsonPropertyName("version")] public string Version { get; set; } = "";
@@ -60,6 +73,7 @@ public sealed class UpdateManifest
     [JsonPropertyName("rollout_percent")] public int RolloutPercent { get; set; } = 100;
     [JsonPropertyName("release_notes")] public string ReleaseNotes { get; set; } = "";
     [JsonPropertyName("entry")] public string Entry { get; set; } = "Aerisflow.exe";
+    [JsonPropertyName("archive")] public ManifestArchive? Archive { get; set; }
     [JsonPropertyName("files")] public List<ManifestFile> Files { get; set; } = new();
 }
 
@@ -124,9 +138,26 @@ public sealed class UpdateService
 
     public string DeviceId()
     {
-        string p = Path.Combine(UpdateConfig.DataDir, "device.json");
+        string p = UpdateConfig.DevicePath;
+        string legacy = UpdateConfig.LegacyDevicePath;
         try
         {
+            if (!File.Exists(p) && File.Exists(legacy)
+                && !string.Equals(p, legacy, StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var old = JsonSerializer.Deserialize<DeviceDoc>(File.ReadAllText(legacy));
+                    if (old != null && !string.IsNullOrWhiteSpace(old.id))
+                    {
+                        Directory.CreateDirectory(UpdateConfig.DataDir);
+                        File.WriteAllText(p, JsonSerializer.Serialize(old));
+                        return old.id;
+                    }
+                }
+                catch { }
+            }
+
             if (File.Exists(p))
             {
                 string? id = JsonSerializer.Deserialize<DeviceDoc>(File.ReadAllText(p))?.id;
@@ -147,19 +178,55 @@ public sealed class UpdateService
 
     public CurrentState? ReadCurrent()
     {
-        string p = UpdateConfig.CurrentPath;
-        if (!File.Exists(p)) return null;
-        try { return JsonSerializer.Deserialize<CurrentState>(File.ReadAllText(p)); }
+        var current = ReadCurrentFile(UpdateConfig.CurrentPath);
+        string legacy = UpdateConfig.LegacyCurrentPath;
+        bool hasLegacy = !string.Equals(legacy, UpdateConfig.CurrentPath, StringComparison.OrdinalIgnoreCase);
+        var legacyCurrent = hasLegacy ? ReadCurrentFile(legacy) : null;
+
+        if (legacyCurrent != null && (current == null
+            || UpdateService.CompareVersion(legacyCurrent.Version, current.Version) > 0))
+        {
+            try { WriteCurrent(legacyCurrent); } catch { }
+            return legacyCurrent;
+        }
+
+        if (current != null && legacyCurrent != null
+            && UpdateService.CompareVersion(current.Version, legacyCurrent.Version) > 0)
+        {
+            try { WriteCurrent(current); } catch { }
+        }
+        return current;
+    }
+
+    private static CurrentState? ReadCurrentFile(string path)
+    {
+        if (!File.Exists(path)) return null;
+        try { return JsonSerializer.Deserialize<CurrentState>(File.ReadAllText(path)); }
         catch { return null; }
     }
 
     public void WriteCurrent(CurrentState s)
     {
-        Directory.CreateDirectory(UpdateConfig.DataDir);
-        string p = UpdateConfig.CurrentPath;
-        string tmp = p + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(s));
-        File.Move(tmp, p, true);
+        string json = JsonSerializer.Serialize(s);
+        WriteCurrentFile(UpdateConfig.CurrentPath, json);
+
+        // Releases up to 1.1.x used a pointer next to Launcher.exe. Keep it in
+        // sync when it exists so the old launcher can still boot the new app.
+        string legacy = UpdateConfig.LegacyCurrentPath;
+        if (!string.Equals(legacy, UpdateConfig.CurrentPath, StringComparison.OrdinalIgnoreCase)
+            && File.Exists(legacy))
+        {
+            try { WriteCurrentFile(legacy, json); } catch { }
+        }
+    }
+
+    private static void WriteCurrentFile(string path, string json)
+    {
+        string? parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, path, true);
     }
 
     public async Task<UpdateInfo?> CheckAsync()
@@ -290,44 +357,144 @@ public sealed class UpdateService
         if (info.ManifestBytes.Length > 0) File.WriteAllBytes(Path.Combine(target, "manifest.json"), info.ManifestBytes);
         if (info.SignatureBytes.Length > 0) File.WriteAllBytes(Path.Combine(target, "manifest.sig"), info.SignatureBytes);
 
-        string source = CurrentAppDir;
-        int done = 0;
-        foreach (var f in info.Manifest.Files)
-        {
-            string dst = Path.Combine(target, f.Path.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
-            string src = Path.Combine(source, f.Path.Replace('/', Path.DirectorySeparatorChar));
+        if (info.Manifest.Archive != null)
+            await StageArchiveAsync(info, target, progress);
+        else
+            await StageFilesAsync(info, target, progress);
 
-            if (File.Exists(src) && UpdateCrypto.Sha256File(src) == f.Sha256)
-            {
-                File.Copy(src, dst, true);
-            }
-            else
-            {
-                if (!info.AssetUrls.TryGetValue(f.Asset, out var url))
-                throw new InvalidOperationException("asset missing: " + f.Asset);
-                string tmp = dst + ".dl";
-                await using (var fs = File.Create(tmp))
-                await using (var stream = await _http.GetStreamAsync(url))
-                await stream.CopyToAsync(fs);
-                if (UpdateCrypto.Sha256File(tmp) != f.Sha256)
-                {
-                    File.Delete(tmp);
-                    throw new InvalidOperationException("hash mismatch: " + f.Path);
-                }
-                File.Move(tmp, dst, true);
-            }
-
-            done++;
-            progress?.Report((double)done / Math.Max(1, info.Manifest.Files.Count));
-        }
-
-        if (!File.Exists(Path.Combine(target, info.Manifest.Entry)))
-        throw new InvalidOperationException("entry missing after staging: " + info.Manifest.Entry);
+        string entry = GetSafeDestination(target, info.Manifest.Entry);
+        if (!File.Exists(entry))
+            throw new InvalidOperationException("entry missing after staging: " + info.Manifest.Entry);
 
         File.WriteAllText(marker, DateTime.UtcNow.ToString("O"));
         return target;
     }
+
+    private async Task StageArchiveAsync(UpdateInfo info, string target, IProgress<double>? progress)
+    {
+        var archiveInfo = info.Manifest.Archive!;
+        if (string.IsNullOrWhiteSpace(archiveInfo.Asset) || string.IsNullOrWhiteSpace(archiveInfo.Sha256))
+            throw new InvalidOperationException("archive manifest is incomplete");
+        if (!info.AssetUrls.TryGetValue(archiveInfo.Asset, out var url))
+            throw new InvalidOperationException("asset missing: " + archiveInfo.Asset);
+
+        string tempArchive = target + ".zip.dl";
+        try
+        {
+            await DownloadVerifiedAsync(url, tempArchive, archiveInfo.Sha256, archiveInfo.Size,
+                value => progress?.Report(value * 0.65));
+
+            using (var stream = File.OpenRead(tempArchive))
+            using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
+            {
+                var entries = archive.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
+                long totalBytes = entries.Sum(e => Math.Max(0, e.Length));
+                long extractedBytes = 0;
+                foreach (var entry in entries)
+                {
+                    string relative = entry.FullName.Replace('\\', '/');
+                    if (IsUpdateMetadata(relative))
+                        throw new InvalidDataException("update archive contains metadata: " + relative);
+
+                    string destination = GetSafeDestination(target, relative);
+                    string? parent = Path.GetDirectoryName(destination);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    entry.ExtractToFile(destination, true);
+
+                    extractedBytes += Math.Max(0, entry.Length);
+                    double fraction = totalBytes > 0 ? (double)extractedBytes / totalBytes : 1;
+                    progress?.Report(0.65 + 0.35 * fraction);
+                }
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tempArchive)) File.Delete(tempArchive); } catch { }
+        }
+    }
+
+    private async Task StageFilesAsync(UpdateInfo info, string target, IProgress<double>? progress)
+    {
+        string source = CurrentAppDir;
+        int done = 0;
+        int count = Math.Max(1, info.Manifest.Files.Count);
+        foreach (var file in info.Manifest.Files)
+        {
+            string relative = file.Path.Replace('\\', '/');
+            string destination = GetSafeDestination(target, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            string sourceFile = GetSafeDestination(source, relative);
+
+            if (File.Exists(sourceFile) && UpdateCrypto.Sha256File(sourceFile) == file.Sha256)
+            {
+                File.Copy(sourceFile, destination, true);
+            }
+            else
+            {
+                if (!info.AssetUrls.TryGetValue(file.Asset, out var url))
+                    throw new InvalidOperationException("asset missing: " + file.Asset);
+                string temporary = destination + ".dl";
+                await DownloadVerifiedAsync(url, temporary, file.Sha256, file.Size,
+                    value => progress?.Report((done + value) / count));
+                File.Move(temporary, destination, true);
+            }
+
+            done++;
+            progress?.Report((double)done / count);
+        }
+    }
+
+    private async Task DownloadVerifiedAsync(
+        string url, string destination, string expectedSha256, long expectedSize, Action<double>? progress)
+    {
+        try
+        {
+            using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            response.EnsureSuccessStatusCode();
+            long? contentLength = response.Content.Headers.ContentLength;
+            await using (var input = await response.Content.ReadAsStreamAsync())
+            await using (var output = File.Create(destination))
+            {
+                byte[] buffer = new byte[81920];
+                long received = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                {
+                    await output.WriteAsync(buffer, 0, read);
+                    received += read;
+                    if (contentLength > 0) progress?.Invoke(Math.Min(1, (double)received / contentLength.Value));
+                }
+            }
+
+            var info = new FileInfo(destination);
+            if (expectedSize > 0 && info.Length != expectedSize)
+                throw new InvalidOperationException("size mismatch: " + destination);
+            if (UpdateCrypto.Sha256File(destination) != expectedSha256)
+                throw new InvalidOperationException("hash mismatch: " + destination);
+            progress?.Invoke(1);
+        }
+        catch
+        {
+            try { if (File.Exists(destination)) File.Delete(destination); } catch { }
+            throw;
+        }
+    }
+
+    private static string GetSafeDestination(string root, string relative)
+    {
+        if (string.IsNullOrWhiteSpace(relative)) throw new InvalidDataException("empty update path");
+        string normalized = relative.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+        if (Path.IsPathRooted(normalized)) throw new InvalidDataException("rooted update path: " + relative);
+        string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string full = Path.GetFullPath(Path.Combine(root, normalized));
+        if (!full.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("update path escapes its folder: " + relative);
+        return full;
+    }
+
+    private static bool IsUpdateMetadata(string relative)
+        => relative is "staged.ok" or "healthy.ok" or "manifest.json" or "manifest.sig"
+            or "current.json" or "settings.json" or "device.json";
 
     public void ApplyStaged(string stagedDir)
     {
@@ -377,14 +544,19 @@ public static class UpdateManager
     public static UpdateService Service { get; } = new UpdateService();
 
     public static event Action<UpdateInfo>? UpdateAvailable;
+    public static event Action? StageStarted;
     public static event Action<double>? StageProgress;
     public static event Action? StageCompleted;
+    public static event Action<string>? StageFailed;
     public static event Action? FadeOutRequested;
 
     public static UpdateInfo? Pending { get; private set; }
     public static string? StagedDir { get; private set; }
     public static bool Deferred { get; private set; }
     public static bool IsStaged => StagedDir != null;
+    public static bool IsStaging { get; private set; }
+    public static double CurrentProgress { get; private set; }
+    public static string? LastError { get; private set; }
 
     /// <summary>False when the user turned automatic updates off. Manual checks still work.</summary>
     public static bool AutoCheckEnabled { get; private set; } = true;
@@ -397,7 +569,8 @@ public static class UpdateManager
     private static bool _initialCheckQueued;
 
     public static bool UpdatesEnabled =>
-        File.Exists(UpdateConfig.CurrentPath) && File.Exists(Path.Combine(UpdateConfig.RootDir, "Launcher.exe"));
+        (File.Exists(UpdateConfig.CurrentPath) || File.Exists(UpdateConfig.LegacyCurrentPath))
+        && File.Exists(Path.Combine(UpdateConfig.RootDir, "Launcher.exe"));
 
     public static void Attach(Application app)
     {
@@ -488,15 +661,22 @@ public static class UpdateManager
         if (!UpdatesEnabled) return;
         if (!await Gate.WaitAsync(0)) return;
         LastCheckWasAutomatic = automatic;
+        LastError = null;
+        bool stageStarted = false;
         try
         {
             var info = await Service.CheckAsync();
             if (info == null) return;
             Pending = info;
             UpdateAvailable?.Invoke(info);
+            stageStarted = true;
             await StageCoreAsync(info, null);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            if (!stageStarted) StageFailed?.Invoke(ex.Message);
+        }
         finally
         {
             Gate.Release();
@@ -519,10 +699,33 @@ public static class UpdateManager
 
     private static async Task<string> StageCoreAsync(UpdateInfo info, IProgress<double>? p)
     {
-        var progress = new Progress<double>(v => { p?.Report(v); StageProgress?.Invoke(v); });
-        StagedDir = await Service.StageAsync(info, progress);
-        StageCompleted?.Invoke();
-        return StagedDir;
+        IsStaging = true;
+        CurrentProgress = 0;
+        LastError = null;
+        StageStarted?.Invoke();
+        try
+        {
+            var progress = new Progress<double>(v =>
+            {
+                CurrentProgress = v;
+                p?.Report(v);
+                StageProgress?.Invoke(v);
+            });
+            StagedDir = await Service.StageAsync(info, progress);
+            CurrentProgress = 1;
+            StageCompleted?.Invoke();
+            return StagedDir;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            StageFailed?.Invoke(ex.Message);
+            throw;
+        }
+        finally
+        {
+            IsStaging = false;
+        }
     }
 
     public static void MarkDeferred() => Deferred = true;
@@ -645,7 +848,7 @@ public static class UpdateManager
     {
         string root = UpdateConfig.RootDir;
         string launcher = Path.Combine(root, "Launcher.exe");
-        if (File.Exists(launcher) && File.Exists(UpdateConfig.CurrentPath)) return launcher;
+        if (File.Exists(launcher) && (File.Exists(UpdateConfig.CurrentPath) || File.Exists(UpdateConfig.LegacyCurrentPath))) return launcher;
 
         string? process = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(process) && File.Exists(process)) return process;

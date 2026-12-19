@@ -176,6 +176,8 @@ internal static class Program
             // Binaries live under Program Files for UIAccess; the mutable
             // version pointer stays in per-user data so no elevation is needed.
             string path = Path.Combine(DataDir, "current.json");
+            string legacy = Path.Combine(root, "current.json");
+            if (File.Exists(legacy) && (!File.Exists(path) || IsNewer(legacy, path))) path = legacy;
             if (!File.Exists(path)) return state;
             using var document = JsonDocument.Parse(File.ReadAllText(path));
             if (document.RootElement.ValueKind != JsonValueKind.Object) return state;
@@ -185,6 +187,22 @@ internal static class Program
         }
         catch { }
         return state;
+    }
+
+    private static bool IsNewer(string candidate, string current)
+    {
+        try
+        {
+            using var candidateDocument = JsonDocument.Parse(File.ReadAllText(candidate));
+            using var currentDocument = JsonDocument.Parse(File.ReadAllText(current));
+            string candidateVersion = ReadString(candidateDocument.RootElement, "version");
+            string currentVersion = ReadString(currentDocument.RootElement, "version");
+            return new VersionOrder().Compare(candidateVersion, currentVersion) > 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string ReadString(JsonElement element, string name)
@@ -217,6 +235,15 @@ internal static class Program
             string tmp = path + ".tmp";
             File.WriteAllBytes(tmp, buffer.ToArray());
             File.Move(tmp, path, true);
+
+            // Keep the legacy pointer available to launchers from 1.1.x.
+            string legacy = Path.Combine(root, "current.json");
+            if (File.Exists(legacy) && !string.Equals(legacy, path, StringComparison.OrdinalIgnoreCase))
+            {
+                string legacyTmp = legacy + ".tmp";
+                File.WriteAllBytes(legacyTmp, buffer.ToArray());
+                File.Move(legacyTmp, legacy, true);
+            }
         }
         catch { }
     }

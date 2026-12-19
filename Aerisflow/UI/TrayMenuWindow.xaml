@@ -569,10 +569,19 @@
                                 <ScrollViewer MaxHeight="90" VerticalScrollBarVisibility="Auto" Margin="0,4,0,6">
                                     <TextBlock x:Name="UpdateNotesText" Foreground="#99FFFFFF" FontSize="11.5" TextWrapping="Wrap"/>
                                 </ScrollViewer>
-                                <ProgressBar x:Name="UpdateProgress" Height="4" Minimum="0" Maximum="1"
-                                             Background="#33FFFFFF" BorderThickness="0"
-                                             Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"
-                                             Margin="0,0,0,6"/>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ProgressBar x:Name="UpdateProgress" Height="4" Minimum="0" Maximum="1"
+                                                 VerticalAlignment="Center"
+                                                 Background="#33FFFFFF" BorderThickness="0"
+                                                 Foreground="{DynamicResource {x:Static SystemColors.AccentColorBrushKey}}"/>
+                                    <TextBlock x:Name="UpdateProgressValue" Grid.Column="1" MinWidth="34"
+                                               Margin="8,0,0,0" HorizontalAlignment="Right"
+                                               Foreground="#CCFFFFFF" FontSize="10" TextAlignment="Right"/>
+                                </Grid>
                                 <Button x:Name="UpdateNowButton" Style="{StaticResource MenuButton}"
                                         Content="Update &amp; restart" Margin="0,0,0,2"/>
                                 <Button x:Name="DeferButton" Style="{StaticResource MenuButton}"

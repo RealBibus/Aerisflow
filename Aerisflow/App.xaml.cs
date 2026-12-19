@@ -17,6 +17,7 @@ public partial class App : global::System.Windows.Application
     private readonly WindowShaker _shaker = new WindowShaker();
     private DispatcherTimer? _shakeTimer;
     private AppSettings? _settings;
+    private int _lastTrayProgress = -1;
     private readonly SnowEngine _engine = new SnowEngine();
     private Mutex? _instanceMutex;
     private static AudioPulse? _audio;
@@ -89,8 +90,11 @@ public partial class App : global::System.Windows.Application
 
         _overlay = GpuSnowOverlay.TryCreate(_engine);
 
-        UpdateManager.Attach(this);
+        UpdateManager.StageStarted += OnUpdateStageStarted;
+        UpdateManager.StageProgress += OnUpdateStageProgress;
         UpdateManager.StageCompleted += OnUpdateStaged;
+        UpdateManager.StageFailed += OnUpdateStageFailed;
+        UpdateManager.Attach(this);
         if (UpdateManager.IsStaged) NotifyStagedUpdate("downloaded earlier");
     }
 
@@ -122,8 +126,37 @@ public partial class App : global::System.Windows.Application
         return true;
     }
 
+    private void OnUpdateStageStarted()
+    {
+        _lastTrayProgress = 0;
+        Dispatcher.BeginInvoke(new Action(() => _tray?.SetToolTip("Aerisflow — update 0%")));
+    }
+
+    private void OnUpdateStageProgress(double value)
+    {
+        int percent = (int)Math.Round(Math.Clamp(value, 0, 1) * 100);
+        if (percent == _lastTrayProgress || (percent % 5 != 0 && percent != 100)) return;
+        _lastTrayProgress = percent;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (!UpdateManager.IsStaged) _tray?.SetToolTip($"Aerisflow — update {percent}%");
+        }));
+    }
+
+    private void OnUpdateStageFailed(string error)
+    {
+        _lastTrayProgress = -1;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _tray?.SetToolTip("Aerisflow — update failed");
+            _tray?.ShowNotification("Aerisflow update failed", error);
+        }));
+    }
+
     private void OnUpdateStaged()
     {
+        _lastTrayProgress = -1;
+        Dispatcher.BeginInvoke(new Action(() => _tray?.SetToolTip("Aerisflow")));
         NotifyStagedUpdate(UpdateManager.LastCheckWasAutomatic
         ? "downloaded automatically"
         : "downloaded after your permission");
@@ -194,7 +227,10 @@ public partial class App : global::System.Windows.Application
         _overlay?.Dispose();
         _overlay = null;
 
+        UpdateManager.StageStarted -= OnUpdateStageStarted;
+        UpdateManager.StageProgress -= OnUpdateStageProgress;
         UpdateManager.StageCompleted -= OnUpdateStaged;
+        UpdateManager.StageFailed -= OnUpdateStageFailed;
 
         _engine.LightningStruck -= OnLightningStruck;
         _shakeTimer?.Stop();

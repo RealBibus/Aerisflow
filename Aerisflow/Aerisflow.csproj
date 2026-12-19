@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Aerisflow</AssemblyName>
     <RootNamespace>Aerisflow</RootNamespace>
-    <Version>1.1.3</Version>
+    <Version>1.2.0</Version>
     <ApplicationIcon>Aerisflow.ico</ApplicationIcon>
     <!-- UIAccess is only requested in signed release builds. Local dev builds
          stay launchable from the repository/bin folders. -->

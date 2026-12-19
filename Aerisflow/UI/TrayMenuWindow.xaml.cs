@@ -232,8 +232,10 @@ public partial class TrayMenuWindow : Window
         UpdateNowButton.Click += async (_, _) => await UpdateNowAsync();
         DeferButton.Click += async (_, _) => await DeferAsync();
         UpdateManager.UpdateAvailable += OnUpdateAvailable;
+        UpdateManager.StageStarted += OnStageStarted;
         UpdateManager.StageProgress += OnStageProgress;
         UpdateManager.StageCompleted += OnStageCompleted;
+        UpdateManager.StageFailed += OnStageFailed;
         if (UpdateManager.Pending != null) ShowUpdateCard(UpdateManager.Pending);
         if (!_settings.AutoUpdate && UpdateManager.Pending == null) UpdateStatusValue.Text = "Manual only";
 
@@ -245,8 +247,10 @@ public partial class TrayMenuWindow : Window
         Closed += (_, _) =>
         {
             UpdateManager.UpdateAvailable -= OnUpdateAvailable;
+            UpdateManager.StageStarted -= OnStageStarted;
             UpdateManager.StageProgress -= OnStageProgress;
             UpdateManager.StageCompleted -= OnStageCompleted;
+            UpdateManager.StageFailed -= OnStageFailed;
         };
     }
 
@@ -324,17 +328,46 @@ public partial class TrayMenuWindow : Window
     }
 
     private void OnUpdateAvailable(UpdateInfo info) => Dispatcher.Invoke(() => ShowUpdateCard(info));
-    private void OnStageProgress(double v) => Dispatcher.Invoke(() => UpdateProgress.Value = v);
+
+    private void OnStageStarted() => Dispatcher.Invoke(() =>
+    {
+        if (UpdateManager.Pending == null) return;
+        UpdateCard.Visibility = Visibility.Visible;
+        UpdateProgress.Value = 0;
+        UpdateProgressValue.Text = "0%";
+        UpdateStatusValue.Text = "Downloading… 0%";
+    });
+
+    private void OnStageProgress(double value) => Dispatcher.Invoke(() =>
+    {
+        double clamped = Math.Clamp(value, 0, 1);
+        int percent = (int)Math.Round(clamped * 100);
+        UpdateProgress.Value = clamped;
+        UpdateProgressValue.Text = $"{percent}%";
+        if (!UpdateManager.IsStaged) UpdateStatusValue.Text = $"Downloading… {percent}%";
+    });
 
     private void OnStageCompleted() => Dispatcher.Invoke(() =>
     {
         UpdateProgress.Value = 1;
+        UpdateProgressValue.Text = "100%";
         UpdateStatusValue.Text = "Ready · installs on shutdown";
+        UpdateNowButton.IsEnabled = true;
+        DeferButton.IsEnabled = true;
         string how = UpdateManager.LastCheckWasAutomatic
         ? "downloaded automatically"
         : "downloaded after your permission";
         UpdateNotesText.Text = $"The update was {how}. It will be installed when you sign out, " +
         "shut down or exit Aerisflow.";
+    });
+
+    private void OnStageFailed(string error) => Dispatcher.Invoke(() =>
+    {
+        UpdateStatusValue.Text = "Download failed";
+        UpdateProgressValue.Text = "";
+        UpdateNowButton.IsEnabled = true;
+        DeferButton.IsEnabled = true;
+        UpdateCard.ToolTip = error;
     });
 
     private void ShowUpdateCard(UpdateInfo info)
@@ -343,9 +376,14 @@ public partial class TrayMenuWindow : Window
         UpdateNotesText.Text = string.IsNullOrWhiteSpace(info.Manifest.ReleaseNotes)
         ? "No release notes."
         : info.Manifest.ReleaseNotes;
+        double progress = Math.Clamp(UpdateManager.CurrentProgress, 0, 1);
+        UpdateProgress.Value = progress;
+        UpdateProgressValue.Text = UpdateManager.IsStaged ? "100%" : $"{(int)Math.Round(progress * 100)}%";
         UpdateStatusValue.Text = UpdateManager.IsStaged
         ? "Ready · installs on shutdown"
-        : "Downloading in background…";
+        : UpdateManager.IsStaging
+            ? $"Downloading… {UpdateProgressValue.Text}"
+            : UpdateManager.LastError != null ? "Download failed" : "Waiting to download…";
         UpdateCard.Visibility = Visibility.Visible;
     }
 
@@ -359,10 +397,22 @@ public partial class TrayMenuWindow : Window
         }
         _checking = true;
         UpdateStatusValue.Text = "Checking…";
-        await UpdateManager.CheckNowAsync();
-        if (UpdateManager.Pending == null) UpdateStatusValue.Text = "Up to date";
-        else if (UpdateManager.IsStaged) UpdateStatusValue.Text = "Ready · installs on shutdown";
-        _checking = false;
+        try
+        {
+            await UpdateManager.CheckNowAsync();
+            if (UpdateManager.LastError != null) UpdateStatusValue.Text = "Check failed";
+            else if (UpdateManager.Pending == null) UpdateStatusValue.Text = "Up to date";
+            else if (UpdateManager.IsStaged) UpdateStatusValue.Text = "Ready · installs on shutdown";
+            else if (UpdateManager.IsStaging) UpdateStatusValue.Text = $"Downloading… {UpdateProgressValue.Text}";
+        }
+        catch
+        {
+            UpdateStatusValue.Text = "Check failed";
+        }
+        finally
+        {
+            _checking = false;
+        }
     }
 
     private async System.Threading.Tasks.Task UpdateNowAsync()

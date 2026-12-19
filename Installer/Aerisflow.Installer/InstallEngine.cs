@@ -407,7 +407,7 @@ public sealed class InstallEngine
 
     private void PreserveUserFiles(string destination)
     {
-        string[] files = { "settings.json", "device.json" };
+        string[] files = { "settings.json", "device.json", "current.json" };
         foreach (string file in files)
         {
             foreach (string root in new[] { DataDir, InstallDir })
