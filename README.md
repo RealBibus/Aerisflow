@@ -1,5 +1,9 @@
 # Aerisflow
 
+[![GitHub](https://img.shields.io/badge/GitHub-RealBibus%2FAerisflow-181717?logo=github)](https://github.com/RealBibus/Aerisflow)
+[![Supported](https://img.shields.io/badge/Supported-active%20development-brightgreen)](https://github.com/RealBibus/Aerisflow)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/)
+
 **Aerisflow 1.2.0** is a Windows application that adds animated weather effects to your desktop: snow, rain, leaves, sakura petals, haze, frost, and lightning. Particles fall over windows, accumulate along their top edges, slide when windows move, and react to user interactions.
 
 The application runs in the system tray, has no main window, and is controlled through a compact menu. Graphics are rendered through the GPU into a transparent click-through overlay, so windows remain interactive.
@@ -275,3 +279,7 @@ During migration from an older installation, settings and state are first looked
 ## License
 
 Aerisflow is distributed under the terms in [LICENSE](LICENSE): use, copying, modification, and distribution are allowed for non-commercial purposes with retention of the copyright notice and attribution. Commercial use is prohibited.
+
+---
+
+Supported - active development, monthly updates
