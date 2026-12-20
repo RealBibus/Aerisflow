@@ -278,7 +278,7 @@ During migration from an older installation, settings and state are first looked
 
 ## License
 
-Aerisflow is distributed under the terms in [LICENSE](LICENSE): use, copying, modification, and distribution are allowed for non-commercial purposes with retention of the copyright notice and attribution. Commercial use is prohibited.
+Licensed under the [RealBibus Source-Available License 1.0](LICENSE). Non-commercial use requires attribution to RealBibus. Commercial use requires prior written agreement and a revenue share of 2–5%.
 
 ---
 
